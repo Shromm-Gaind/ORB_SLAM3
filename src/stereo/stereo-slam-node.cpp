@@ -37,12 +37,6 @@ StereoSlamNode::StereoSlamNode(ORB_SLAM3::System* pSLAM, const std::string& strS
     }
 
     // ---- Build R_ros_orb_ ----
-    // ORB-SLAM camera optical: x_right, y_down, z_forward
-    // ROS body / map:          x_forward, y_left, z_up
-    // p_ros = R_ros_orb * p_orb
-    //   x_ros =  z_orb
-    //   y_ros = -x_orb
-    //   z_ros = -y_orb
     R_ros_orb_ << 0, 0, 1, -1, 0, 0, 0, -1, 0;
 
     // ---- Stereo rectification (unchanged from upstream zang09) ----
@@ -84,8 +78,6 @@ StereoSlamNode::StereoSlamNode(ORB_SLAM3::System* pSLAM, const std::string& strS
     }
 
     // ---- Image subscribers (synchronized) ----
-    // Use the raw rclcpp::Node* overload; the upstream zang09 trick of
-    // wrapping `this` in a shared_ptr<Node> causes a double-free at shutdown.
     left_sub = std::make_shared<message_filters::Subscriber<ImageMsg>>(this, "camera/left");
     right_sub = std::make_shared<message_filters::Subscriber<ImageMsg>>(this, "camera/right");
 
@@ -93,7 +85,7 @@ StereoSlamNode::StereoSlamNode(ORB_SLAM3::System* pSLAM, const std::string& strS
         approximate_sync_policy(10), *left_sub, *right_sub);
     syncApproximate->registerCallback(&StereoSlamNode::GrabStereo, this);
 
-    // ---- Publishers (always create pose; map/keyframes only if enabled) ----
+    // ---- Publishers ----
     pose_pub_ = this->create_publisher<geometry_msgs::msg::PoseStamped>("orb_slam3/pose", 10);
 
     if (publish_map_data_)
@@ -115,42 +107,43 @@ StereoSlamNode::StereoSlamNode(ORB_SLAM3::System* pSLAM, const std::string& strS
         t.header.stamp = this->get_clock()->now();
         t.header.frame_id = base_frame_id_;
         t.child_frame_id = camera_frame_id_;
-        t.transform.translation.x = 0.0;
-        t.transform.translation.y = 0.0;
-        t.transform.translation.z = 0.0;
-        t.transform.rotation.x = 0.0;
-        t.transform.rotation.y = 0.0;
-        t.transform.rotation.z = 0.0;
         t.transform.rotation.w = 1.0;
         static_tf_broadcaster_->sendTransform(t);
     }
 
-    // ---- Map-data timer on its own callback group (only if enabled) ----
+    // ---- Map-data timer on its own callback group ----
     if (publish_map_data_)
     {
         map_cb_group_ = this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
-
         const auto period = std::chrono::duration<double>(1.0 / map_publish_rate_hz_);
         map_timer_ = this->create_wall_timer(std::chrono::duration_cast<std::chrono::nanoseconds>(period),
                                              std::bind(&StereoSlamNode::MapDataTimerCallback, this), map_cb_group_);
     }
 
+    // ---- Services on their own callback group ----
+    // This means service calls don't block image tracking and vice versa
+    // when using MultiThreadedExecutor.
+    service_cb_group_ = this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+
+    get_pose_srv_ = this->create_service<orbslam3_msgs::srv::GetPose>(
+        "orb_slam3/get_pose", std::bind(&StereoSlamNode::handleGetPose, this, _1, _2), rmw_qos_profile_services_default,
+        service_cb_group_);
+
+    get_map_srv_ = this->create_service<orbslam3_msgs::srv::GetMap>(
+        "orb_slam3/get_map", std::bind(&StereoSlamNode::handleGetMap, this, _1, _2), rmw_qos_profile_services_default,
+        service_cb_group_);
+
     RCLCPP_INFO(this->get_logger(),
                 "orbslam3_stereo started. doRectify=%d publish_tf=%d publish_map_data=%d rate=%.1f Hz", (int)doRectify,
                 (int)publish_tf_, (int)publish_map_data_, map_publish_rate_hz_);
+    RCLCPP_INFO(this->get_logger(), "Services: orb_slam3/get_pose, orb_slam3/get_map");
 }
 
 // ---------------------------------------------------------------------------
 // Destructor
 // ---------------------------------------------------------------------------
 StereoSlamNode::~StereoSlamNode()
-{
-    // Do NOT call m_SLAM->Shutdown() here. stereo.cpp's main() owns the
-    // ORB_SLAM3::System on the stack and will call Shutdown() in the right
-    // order after rclcpp::spin() returns. Calling it here causes threads to
-    // be torn down twice and produces a double-free at process exit.
-    RCLCPP_INFO(this->get_logger(), "StereoSlamNode destroyed.");
-}
+{ RCLCPP_INFO(this->get_logger(), "StereoSlamNode destroyed."); }
 
 // ---------------------------------------------------------------------------
 // Image callback
@@ -191,16 +184,18 @@ void StereoSlamNode::GrabStereo(const ImageMsg::SharedPtr msgLeft, const ImageMs
         Tcw = m_SLAM->TrackStereo(cv_ptrLeft->image, cv_ptrRight->image, t);
     }
 
-    // Gate on tracking state. 2 == OK in ORB-SLAM3 (eTrackingState::OK).
-    // This mirrors what the original zang09 wrapper does implicitly: if
-    // tracking failed, Tcw is an identity (or undefined) pose and we should
-    // not publish it as if it were valid.
-    if (m_SLAM->GetTrackingState() != 2)
+    const int state = m_SLAM->GetTrackingState();
+
+    if (state == 2)
     {
-        return;
+        publishPoseAndTF(Tcw, msgLeft->header.stamp);
     }
 
-    publishPoseAndTF(Tcw, msgLeft->header.stamp);
+    // Always update tracking state for GetPose service (so caller knows if lost)
+    {
+        std::lock_guard<std::mutex> lk(pose_mutex_);
+        last_tracking_state_ = state;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -210,43 +205,49 @@ Sophus::SE3f StereoSlamNode::orbToRos(const Sophus::SE3f& Twc_orb) const
 {
     const Eigen::Matrix3f& R = R_ros_orb_;
     const Eigen::Matrix3f Rt = R.transpose();
-    const Eigen::Matrix3f rot_ros = R * Twc_orb.rotationMatrix() * Rt;
-    const Eigen::Vector3f t_ros = R * Twc_orb.translation();
-    return Sophus::SE3f(rot_ros, t_ros);
+    return Sophus::SE3f(R * Twc_orb.rotationMatrix() * Rt, R * Twc_orb.translation());
 }
 
 Eigen::Vector3f StereoSlamNode::orbPointToRos(const Eigen::Vector3f& p_orb) const
 { return R_ros_orb_ * p_orb; }
 
 // ---------------------------------------------------------------------------
-// Light publishers — SAFE, only use stack-local Sophus pose
+// Light publishers — pose + TF (called from image callback)
 // ---------------------------------------------------------------------------
 void StereoSlamNode::publishPoseAndTF(const Sophus::SE3f& Tcw, const rclcpp::Time& stamp)
 {
-    // Tcw: world -> camera. We want camera-in-world:
     const Sophus::SE3f Twc_orb = Tcw.inverse();
     const Sophus::SE3f Twc_ros = orbToRos(Twc_orb);
 
     const Eigen::Quaternionf q(Twc_ros.rotationMatrix());
     const Eigen::Vector3f tr = Twc_ros.translation();
 
-    // --- PoseStamped ---
-    if (pose_pub_->get_subscription_count() > 0)
+    // Build pose message (reused for both topic and cache)
+    geometry_msgs::msg::PoseStamped pose_msg;
+    pose_msg.header.stamp = stamp;
+    pose_msg.header.frame_id = map_frame_id_;
+    pose_msg.pose.position.x = tr.x();
+    pose_msg.pose.position.y = tr.y();
+    pose_msg.pose.position.z = tr.z();
+    pose_msg.pose.orientation.x = q.x();
+    pose_msg.pose.orientation.y = q.y();
+    pose_msg.pose.orientation.z = q.z();
+    pose_msg.pose.orientation.w = q.w();
+
+    // Cache for GetPose service
     {
-        geometry_msgs::msg::PoseStamped msg;
-        msg.header.stamp = stamp;
-        msg.header.frame_id = map_frame_id_;
-        msg.pose.position.x = tr.x();
-        msg.pose.position.y = tr.y();
-        msg.pose.position.z = tr.z();
-        msg.pose.orientation.x = q.x();
-        msg.pose.orientation.y = q.y();
-        msg.pose.orientation.z = q.z();
-        msg.pose.orientation.w = q.w();
-        pose_pub_->publish(msg);
+        std::lock_guard<std::mutex> lk(pose_mutex_);
+        last_pose_ = pose_msg;
+        has_pose_ = true;
     }
 
-    // --- TF map -> base_link ---
+    // Publish pose topic
+    if (pose_pub_->get_subscription_count() > 0)
+    {
+        pose_pub_->publish(pose_msg);
+    }
+
+    // Publish TF: map -> base_link
     if (publish_tf_ && tf_broadcaster_)
     {
         geometry_msgs::msg::TransformStamped tf_msg;
@@ -265,17 +266,81 @@ void StereoSlamNode::publishPoseAndTF(const Sophus::SE3f& Tcw, const rclcpp::Tim
 }
 
 // ---------------------------------------------------------------------------
-// Heavy publishers — run from the map-data timer, under Map::mMutexMapUpdate
+// Shared map-reading logic
 // ---------------------------------------------------------------------------
-// Helper: pack a vector of XYZ floats into a PointCloud2 message.
-static sensor_msgs::msg::PointCloud2 makeXyzCloud(const std::vector<Eigen::Vector3f>& pts, const std::string& frame_id,
-                                                  const rclcpp::Time& stamp)
+StereoSlamNode::MapSnapshot StereoSlamNode::snapshotCurrentMap(bool include_points, bool include_keyframes)
+{
+    MapSnapshot snap;
+
+    ORB_SLAM3::Atlas* atlas = m_SLAM->GetAtlas();
+    if (!atlas)
+    {
+        return snap;
+    }
+
+    ORB_SLAM3::Map* current = atlas->GetCurrentMap();
+    if (!current)
+    {
+        return snap;
+    }
+
+    snap.map_id = current->GetId();
+
+    // Hold the map mutex only while copying out raw data.
+    std::unique_lock<std::mutex> lock(current->mMutexMapUpdate);
+
+    if (include_points)
+    {
+        const auto all = current->GetAllMapPoints();
+        constexpr size_t kBytesPerPoint = 3 * sizeof(float); // 12
+        snap.point_data.resize(all.size() * kBytesPerPoint);
+        float* dst = reinterpret_cast<float*>(snap.point_data.data());
+        size_t n = 0;
+        for (auto* mp: all)
+        {
+            if (!mp || mp->isBad())
+            {
+                continue;
+            }
+            const Eigen::Vector3f p = orbPointToRos(mp->GetWorldPos());
+            dst[3 * n + 0] = p.x();
+            dst[3 * n + 1] = p.y();
+            dst[3 * n + 2] = p.z();
+            ++n;
+        }
+        snap.point_data.resize(n * kBytesPerPoint);
+        snap.num_points = n;
+    }
+
+    if (include_keyframes)
+    {
+        const auto kfs = current->GetAllKeyFrames();
+        snap.kf_poses.reserve(kfs.size());
+        for (auto* kf: kfs)
+        {
+            if (!kf || kf->isBad())
+            {
+                continue;
+            }
+            const Sophus::SE3f Twc_ros = orbToRos(kf->GetPoseInverse());
+            snap.kf_poses.emplace_back(Twc_ros.translation(), Eigen::Quaternionf(Twc_ros.rotationMatrix()));
+        }
+    }
+
+    return snap; // lock released here via RAII
+}
+
+// ---------------------------------------------------------------------------
+// PointCloud2 / PoseArray builders
+// ---------------------------------------------------------------------------
+sensor_msgs::msg::PointCloud2 StereoSlamNode::makeCloud(std::vector<uint8_t>&& data, size_t num_points,
+                                                        const std::string& frame_id, const rclcpp::Time& stamp)
 {
     sensor_msgs::msg::PointCloud2 cloud;
     cloud.header.stamp = stamp;
     cloud.header.frame_id = frame_id;
     cloud.height = 1;
-    cloud.width = static_cast<uint32_t>(pts.size());
+    cloud.width = static_cast<uint32_t>(num_points);
     cloud.is_bigendian = false;
     cloud.is_dense = true;
     cloud.point_step = 12;
@@ -290,17 +355,36 @@ static sensor_msgs::msg::PointCloud2 makeXyzCloud(const std::vector<Eigen::Vecto
         cloud.fields[i].datatype = sensor_msgs::msg::PointField::FLOAT32;
         cloud.fields[i].count = 1;
     }
-    cloud.data.resize(cloud.row_step);
-    float* dst = reinterpret_cast<float*>(cloud.data.data());
-    for (const auto& p: pts)
-    {
-        *dst++ = p.x();
-        *dst++ = p.y();
-        *dst++ = p.z();
-    }
+    cloud.data = std::move(data); // zero-copy
     return cloud;
 }
 
+geometry_msgs::msg::PoseArray
+StereoSlamNode::makePoseArray(const std::vector<std::pair<Eigen::Vector3f, Eigen::Quaternionf>>& kf_poses,
+                              const std::string& frame_id, const rclcpp::Time& stamp)
+{
+    geometry_msgs::msg::PoseArray pa;
+    pa.header.stamp = stamp;
+    pa.header.frame_id = frame_id;
+    pa.poses.reserve(kf_poses.size());
+    for (const auto& [t, q]: kf_poses)
+    {
+        geometry_msgs::msg::Pose p;
+        p.position.x = t.x();
+        p.position.y = t.y();
+        p.position.z = t.z();
+        p.orientation.x = q.x();
+        p.orientation.y = q.y();
+        p.orientation.z = q.z();
+        p.orientation.w = q.w();
+        pa.poses.push_back(p);
+    }
+    return pa;
+}
+
+// ---------------------------------------------------------------------------
+// Map-data timer callback (periodic topic publishing)
+// ---------------------------------------------------------------------------
 void StereoSlamNode::MapDataTimerCallback()
 {
     if (!publish_map_data_)
@@ -308,113 +392,77 @@ void StereoSlamNode::MapDataTimerCallback()
         return;
     }
 
-    // Requires the one-line patch to System.h:
-    //   Atlas* GetAtlas() { return mpAtlas; }
-    ORB_SLAM3::Atlas* atlas = m_SLAM->GetAtlas();
-    if (atlas == nullptr)
+    const bool want_points = map_points_pub_ && map_points_pub_->get_subscription_count() > 0;
+    const bool want_kfs = keyframes_pub_ && keyframes_pub_->get_subscription_count() > 0;
+    if (!want_points && !want_kfs)
     {
-        return;
+        return; // nobody listening
     }
 
-    ORB_SLAM3::Map* current = atlas->GetCurrentMap();
-    if (current == nullptr)
+    MapSnapshot snap = snapshotCurrentMap(want_points, want_kfs);
+    const auto stamp = this->get_clock()->now();
+
+    if (want_points && snap.num_points > 0)
     {
-        return;
+        map_points_pub_->publish(makeCloud(std::move(snap.point_data), snap.num_points, map_frame_id_, stamp));
     }
 
-    // CRITICAL: hold Map::mMutexMapUpdate while reading keyframes/points.
-    // LocalMapping and LoopClosing both lock this when mutating the map,
-    // so holding it here prevents bad-pointer dereferences and races.
-    // Keep the critical section as short as possible (just copy out the
-    // data we need, then release before doing any publishing).
-    std::vector<Eigen::Vector3f> mp_pts;
-    size_t mp_count = 0;
-    std::vector<std::pair<Eigen::Vector3f, Eigen::Quaternionf>> kf_poses;
-
+    if (want_kfs && !snap.kf_poses.empty())
     {
-        std::unique_lock<std::mutex> lock(current->mMutexMapUpdate);
+        keyframes_pub_->publish(makePoseArray(snap.kf_poses, map_frame_id_, stamp));
+    }
+}
 
-        if (map_points_pub_ && map_points_pub_->get_subscription_count() > 0)
-        {
-            const auto all = current->GetAllMapPoints();
-            // each point takes 12 bytes 3 fields x 4 bytes per float 32
-            constexpr size_t kBytesPerPoint = 3 * sizeof(float);
-            mp_buffer_.resize(all.size() * kBytesPerPoint);
-            float* dst = reinterpret_cast<float*>(mp_buffer_.data());
-            for (auto* mp: all)
-            {
-                if (!mp || mp->isBad())
-                {
-                    continue;
-                }
-                const Eigen::Vector3f p = R_ros_orb_ * mp->GetWorldPos();
-                dst[3 * mp_count + 0] = p.x();
-                dst[3 * mp_count + 1] = p.y();
-                dst[3 * mp_count + 2] = p.z();
-                ++mp_count;
-            }
-            mp_buffer_.resize(mp_count * kBytesPerPoint);
-        }
-        if (keyframes_pub_ && keyframes_pub_->get_subscription_count() > 0)
-        {
-            const std::vector<ORB_SLAM3::KeyFrame*> kfs = current->GetAllKeyFrames();
-            kf_poses.reserve(kfs.size());
-            for (auto* kf: kfs)
-            {
-                if (kf == nullptr || kf->isBad())
-                {
-                    continue;
-                }
-                const Sophus::SE3f Twc_orb = kf->GetPoseInverse();
-                const Sophus::SE3f Twc_ros = orbToRos(Twc_orb);
-                kf_poses.emplace_back(Twc_ros.translation(), Eigen::Quaternionf(Twc_ros.rotationMatrix()));
-            }
-        }
-    } // <-- mMutexMapUpdate released here
+// ---------------------------------------------------------------------------
+// Service: GetPose
+// ---------------------------------------------------------------------------
+void StereoSlamNode::handleGetPose(const std::shared_ptr<orbslam3_msgs::srv::GetPose::Request> /*request*/,
+                                   std::shared_ptr<orbslam3_msgs::srv::GetPose::Response> response)
+{
+    std::lock_guard<std::mutex> lk(pose_mutex_);
+
+    response->tracking_state = last_tracking_state_;
+
+    if (has_pose_ && last_tracking_state_ == 2)
+    {
+        response->success = true;
+        response->pose = last_pose_;
+    }
+    else
+    {
+        response->success = false;
+        // pose field left default-initialised
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Service: GetMap
+// ---------------------------------------------------------------------------
+void StereoSlamNode::handleGetMap(const std::shared_ptr<orbslam3_msgs::srv::GetMap::Request> request,
+                                  std::shared_ptr<orbslam3_msgs::srv::GetMap::Response> response)
+{
+    MapSnapshot snap = snapshotCurrentMap(request->include_map_points, request->include_keyframes);
+
+    if (snap.num_points == 0 && snap.kf_poses.empty())
+    {
+        response->success = false;
+        return;
+    }
 
     const auto stamp = this->get_clock()->now();
 
-    if (map_points_pub_ && mp_count > 0)
+    response->success = true;
+    response->map_id = snap.map_id;
+    response->num_map_points = static_cast<uint32_t>(snap.num_points);
+    response->num_keyframes = static_cast<uint32_t>(snap.kf_poses.size());
+
+    if (request->include_map_points && snap.num_points > 0)
     {
-        sensor_msgs::msg::PointCloud2 cloud;
-        cloud.header.stamp = stamp;
-        cloud.header.frame_id = map_frame_id_;
-        cloud.height = 1;
-        cloud.width = static_cast<uint32_t>(mp_count);
-        cloud.is_bigendian = false;
-        cloud.is_dense = true;
-        cloud.point_step = 12;
-        cloud.row_step = cloud.point_step * cloud.width;
-        cloud.fields.resize(3);
-        const char* names[3] = {"x", "y", "z"};
-        for (int i = 0; i < 3; ++i)
-        {
-            cloud.fields[i].name = names[i];
-            cloud.fields[i].offset = i * 4;
-            cloud.fields[i].datatype = sensor_msgs::msg::PointField::FLOAT32;
-            cloud.fields[i].count = 1;
-        }
-        cloud.data = std::move(mp_buffer_); // zero-copy hand-off
-        map_points_pub_->publish(cloud);
+        response->map_points = makeCloud(std::move(snap.point_data), snap.num_points, map_frame_id_, stamp);
     }
-    if (keyframes_pub_ && !kf_poses.empty())
+
+    if (request->include_keyframes && !snap.kf_poses.empty())
     {
-        geometry_msgs::msg::PoseArray pa;
-        pa.header.stamp = stamp;
-        pa.header.frame_id = map_frame_id_;
-        pa.poses.reserve(kf_poses.size());
-        for (const auto& [t, q]: kf_poses)
-        {
-            geometry_msgs::msg::Pose p;
-            p.position.x = t.x();
-            p.position.y = t.y();
-            p.position.z = t.z();
-            p.orientation.x = q.x();
-            p.orientation.y = q.y();
-            p.orientation.z = q.z();
-            p.orientation.w = q.w();
-            pa.poses.push_back(p);
-        }
-        keyframes_pub_->publish(pa);
+        response->keyframes = makePoseArray(snap.kf_poses, map_frame_id_, stamp);
     }
 }

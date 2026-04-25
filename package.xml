@@ -21,6 +21,7 @@
   <depend>tf2_eigen</depend>
   <depend>eigen</depend>
   <depend>Pangolin</depend>
+  <depend>orbslam3_msgs</depend>
 
   <export>
     <build_type>ament_cmake</build_type>

@@ -27,6 +27,7 @@ find_package(Sophus REQUIRED)
 find_package(Pangolin REQUIRED)
 find_package(OpenCV REQUIRED)
 find_package(ORB_SLAM3 REQUIRED)
+find_package(orbslam3_msgs REQUIRED)
 
 include_directories(
   include
@@ -71,6 +72,7 @@ ament_target_dependencies(stereo
   tf2_eigen
   ORB_SLAM3
   Pangolin
+  orbslam3_msgs
 )
 target_link_libraries(stereo ${OpenCV_LIBS} Eigen3::Eigen)
 
