@@ -328,6 +328,7 @@ void StereoSlamNode::MapDataTimerCallback()
     // Keep the critical section as short as possible (just copy out the
     // data we need, then release before doing any publishing).
     std::vector<Eigen::Vector3f> mp_pts;
+    size_t mp_count = 0;
     std::vector<std::pair<Eigen::Vector3f, Eigen::Quaternionf>> kf_poses;
 
     {
@@ -335,18 +336,25 @@ void StereoSlamNode::MapDataTimerCallback()
 
         if (map_points_pub_ && map_points_pub_->get_subscription_count() > 0)
         {
-            const std::vector<ORB_SLAM3::MapPoint*> all = current->GetAllMapPoints();
-            mp_pts.reserve(all.size());
+            const auto all = current->GetAllMapPoints();
+            // each point takes 12 bytes 3 fields x 4 bytes per float 32
+            constexpr size_t kBytesPerPoint = 3 * sizeof(float);
+            mp_buffer_.resize(all.size() * kBytesPerPoint);
+            float* dst = reinterpret_cast<float*>(mp_buffer_.data());
             for (auto* mp: all)
             {
-                if (mp == nullptr || mp->isBad())
+                if (!mp || mp->isBad())
                 {
                     continue;
                 }
-                mp_pts.push_back(orbPointToRos(mp->GetWorldPos()));
+                const Eigen::Vector3f p = R_ros_orb_ * mp->GetWorldPos();
+                dst[3 * mp_count + 0] = p.x();
+                dst[3 * mp_count + 1] = p.y();
+                dst[3 * mp_count + 2] = p.z();
+                ++mp_count;
             }
+            mp_buffer_.resize(mp_count * kBytesPerPoint);
         }
-
         if (keyframes_pub_ && keyframes_pub_->get_subscription_count() > 0)
         {
             const std::vector<ORB_SLAM3::KeyFrame*> kfs = current->GetAllKeyFrames();
@@ -366,12 +374,29 @@ void StereoSlamNode::MapDataTimerCallback()
 
     const auto stamp = this->get_clock()->now();
 
-    if (map_points_pub_ && !mp_pts.empty())
+    if (map_points_pub_ && mp_count > 0)
     {
-        auto cloud = makeXyzCloud(mp_pts, map_frame_id_, stamp);
+        sensor_msgs::msg::PointCloud2 cloud;
+        cloud.header.stamp = stamp;
+        cloud.header.frame_id = map_frame_id_;
+        cloud.height = 1;
+        cloud.width = static_cast<uint32_t>(mp_count);
+        cloud.is_bigendian = false;
+        cloud.is_dense = true;
+        cloud.point_step = 12;
+        cloud.row_step = cloud.point_step * cloud.width;
+        cloud.fields.resize(3);
+        const char* names[3] = {"x", "y", "z"};
+        for (int i = 0; i < 3; ++i)
+        {
+            cloud.fields[i].name = names[i];
+            cloud.fields[i].offset = i * 4;
+            cloud.fields[i].datatype = sensor_msgs::msg::PointField::FLOAT32;
+            cloud.fields[i].count = 1;
+        }
+        cloud.data = std::move(mp_buffer_); // zero-copy hand-off
         map_points_pub_->publish(cloud);
     }
-
     if (keyframes_pub_ && !kf_poses.empty())
     {
         geometry_msgs::msg::PoseArray pa;

@@ -95,6 +95,11 @@ private:
 
     // Fixed rotation: ORB optical -> ROS body
     Eigen::Matrix3f R_ros_orb_;
+
+    // -- resuable buffers --
+    // avoids per tick allocations
+    std::vector<uint8_t> mp_buffer_;
+    std::vector<std::pair<Eigen::Vector3f, Eigen::Quaternionf>> kf_poses_;
 };
 
 #endif
