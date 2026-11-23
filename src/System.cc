@@ -470,6 +470,16 @@ System::System(const string &strVocFile, const string &strSettingsFile, const eS
     mpLoopCloser->SetBruteForceMatching(bruteForceLC);    // added
     mptLoopClosing = new thread(&ORB_SLAM3::LoopClosing::Run, mpLoopCloser);
 
+    // Optional dense mapping thread. Off unless DenseMapping.enabled is 1.
+    // It only reads the Atlas, so tracking and mapping are unaffected by it.
+    if(mSensor==STEREO || mSensor==IMU_STEREO || mSensor==RGBD || mSensor==IMU_RGBD)
+    {
+        dense_mapping::DenseConfig denseCfg;
+        dense_mapping::Intrinsics denseK;
+        if(DenseMapping::LoadConfig(strSettingsFile, denseCfg, denseK))
+            mpDenseMapper = new DenseMapping(mpAtlas, denseCfg, denseK);
+    }
+
     //Set pointers between threads
     mpTracker->SetLocalMapper(mpLocalMapper);
     mpTracker->SetLoopClosing(mpLoopCloser);
@@ -789,6 +799,18 @@ void System::Shutdown()
 
     mpLocalMapper->RequestFinish();
     mpLoopCloser->RequestFinish();
+    if(mpDenseMapper)
+    {
+        mpDenseMapper->RequestFinish();
+        const std::string& densePath = mpDenseMapper->GetConfig().save_path;
+        if(!densePath.empty())
+        {
+            if(mpDenseMapper->SavePLY(densePath))
+                cout << "Dense map saved to " << densePath << endl;
+            else
+                cerr << "Could not write dense map to " << densePath << endl;
+        }
+    }
     /*if(mpViewer)
     {
         mpViewer->RequestFinish();

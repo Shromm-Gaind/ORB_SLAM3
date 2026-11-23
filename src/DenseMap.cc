@@ -1,0 +1,355 @@
+/**
+ * This file is part of ORB-SLAM3
+ *
+ * Copyright (C) 2017-2021 Carlos Campos, Richard Elvira, Juan J. Gómez Rodríguez, José M.M. Montiel and Juan D. Tardós,
+ * University of Zaragoza. Copyright (C) 2014-2016 Raúl Mur-Artal, José M.M. Montiel and Juan D. Tardós, University of
+ * Zaragoza.
+ *
+ * Modifications Copyright (C) 2026 Shromm Gaind.
+ * Added 2026: keyframe-anchored dense map built from depth images.
+ *
+ * ORB-SLAM3 is free software: you can redistribute it and/or modify it under the terms of the GNU General Public
+ * License as published by the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * ORB-SLAM3 is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even
+ * the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License along with ORB-SLAM3.
+ * If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#include "DenseMap.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <fstream>
+
+namespace dense_mapping {
+
+namespace {
+
+// Largest depth a 16-bit millimetre value can hold.
+constexpr float kMaxStorableDepthM = 65.535f;
+
+// Voxel indices are packed 21 bits per axis into one 64-bit key, which
+// covers +-2^20 voxels per axis (+-52 km at 5 cm). Points outside are
+// dropped; that is deterministic, so add and remove stay symmetric.
+constexpr int kIndexBias = 1 << 20;
+constexpr int kIndexLimit = 1 << 21;
+
+inline bool pack_key(int ix, int iy, int iz, std::uint64_t& key)
+{
+    const int bx = ix + kIndexBias;
+    const int by = iy + kIndexBias;
+    const int bz = iz + kIndexBias;
+    if (bx < 0 || by < 0 || bz < 0 || bx >= kIndexLimit || by >= kIndexLimit || bz >= kIndexLimit)
+        return false;
+    key = (static_cast<std::uint64_t>(bx) << 42) | (static_cast<std::uint64_t>(by) << 21)
+          | static_cast<std::uint64_t>(bz);
+    return true;
+}
+
+inline void unpack_key(std::uint64_t key, int& ix, int& iy, int& iz)
+{
+    const std::uint64_t mask = (1ull << 21) - 1;
+    ix = static_cast<int>((key >> 42) & mask) - kIndexBias;
+    iy = static_cast<int>((key >> 21) & mask) - kIndexBias;
+    iz = static_cast<int>(key & mask) - kIndexBias;
+}
+
+// Shared decimation loop. `to_mm` maps one source sample to millimetres,
+// returning 0 for an invalid or out-of-range sample.
+template <typename T, typename ToMm>
+DepthFrame decimate(const T* data, int width, int height, std::size_t row_step_bytes, const Intrinsics& K,
+                    const DenseConfig& cfg, ToMm to_mm)
+{
+    DepthFrame f;
+    f.K = K;
+    f.stride = std::max(1, cfg.decimation);
+    f.offset = f.stride / 2; // sample the centre of each block
+    if (!data || width <= 0 || height <= 0)
+        return f;
+
+    f.width = (width - f.offset + f.stride - 1) / f.stride;
+    f.height = (height - f.offset + f.stride - 1) / f.stride;
+    if (f.width <= 0 || f.height <= 0)
+    {
+        f.width = f.height = 0;
+        return f;
+    }
+    f.depth_mm.assign(static_cast<std::size_t>(f.width) * f.height, 0);
+
+    const auto* base = reinterpret_cast<const unsigned char*>(data);
+    for (int r = 0; r < f.height; ++r)
+    {
+        const int v = f.offset + r * f.stride;
+        // memcpy-free row access: rows are T-aligned in every image
+        // container this is fed from (cv::Mat, std::vector).
+        const T* row = reinterpret_cast<const T*>(base + static_cast<std::size_t>(v) * row_step_bytes);
+        std::uint16_t* out = &f.depth_mm[static_cast<std::size_t>(r) * f.width];
+        for (int c = 0; c < f.width; ++c)
+        {
+            const std::uint16_t mm = to_mm(row[f.offset + c * f.stride]);
+            out[c] = mm;
+            f.valid += (mm != 0);
+        }
+    }
+    return f;
+}
+
+} // namespace
+
+DepthFrame decimate_depth_f32(const float* data, int width, int height, std::size_t row_step_bytes,
+                              const Intrinsics& K, const DenseConfig& cfg)
+{
+    const float lo = std::max(cfg.min_depth_m, 0.001f);
+    const float hi = std::min(cfg.max_depth_m, kMaxStorableDepthM);
+    return decimate(data, width, height, row_step_bytes, K, cfg, [lo, hi](float d) -> std::uint16_t {
+        // The comparison is written so that NaN fails it.
+        if (!(d >= lo && d <= hi))
+            return 0;
+        return static_cast<std::uint16_t>(std::lround(d * 1000.0f));
+    });
+}
+
+DepthFrame decimate_depth_u16(const std::uint16_t* data, int width, int height, std::size_t row_step_bytes,
+                              const Intrinsics& K, const DenseConfig& cfg)
+{
+    const float lo = std::max(cfg.min_depth_m, 0.001f) * 1000.0f;
+    const float hi = std::min(cfg.max_depth_m, kMaxStorableDepthM) * 1000.0f;
+    return decimate(data, width, height, row_step_bytes, K, cfg, [lo, hi](std::uint16_t mm) -> std::uint16_t {
+        const float d = static_cast<float>(mm);
+        return (d >= lo && d <= hi) ? mm : std::uint16_t{0};
+    });
+}
+
+DenseMap::DenseMap(const DenseConfig& cfg)
+    : cfg_(cfg), inv_voxel_(1.0f / std::max(cfg.voxel_size_m, 1e-4f)),
+      rot_threshold_rad_(std::max(cfg.reintegrate_rot_deg, 0.0f) * 3.14159265358979f / 180.0f)
+{
+    cfg_.voxel_size_m = 1.0f / inv_voxel_;
+}
+
+void DenseMap::apply(const Entry& e, int sign)
+{
+    const DepthFrame& f = e.frame;
+    if (f.empty() || f.K.fx == 0.0f || f.K.fy == 0.0f)
+        return;
+
+    const Eigen::Matrix3f R = e.Twc.linear();
+    const Eigen::Vector3f t = e.Twc.translation();
+    const float voxel = cfg_.voxel_size_m;
+
+    // Normalised ray x-coordinates, one per column.
+    std::vector<float> xn(static_cast<std::size_t>(f.width));
+    for (int c = 0; c < f.width; ++c)
+        xn[c] = (static_cast<float>(f.offset + c * f.stride) - f.K.cx) / f.K.fx;
+
+    if (sign > 0)
+        voxels_.reserve(voxels_.size() + f.valid / 4);
+
+    for (int r = 0; r < f.height; ++r)
+    {
+        const float yn = (static_cast<float>(f.offset + r * f.stride) - f.K.cy) / f.K.fy;
+        const std::uint16_t* row = &f.depth_mm[static_cast<std::size_t>(r) * f.width];
+        for (int c = 0; c < f.width; ++c)
+        {
+            if (row[c] == 0)
+                continue;
+            const float z = static_cast<float>(row[c]) * 0.001f;
+            const Eigen::Vector3f pw = R * Eigen::Vector3f(xn[c] * z, yn * z, z) + t;
+
+            const float gx = std::floor(pw.x() * inv_voxel_);
+            const float gy = std::floor(pw.y() * inv_voxel_);
+            const float gz = std::floor(pw.z() * inv_voxel_);
+            // Reject non-finite and far-out-of-range values before the int cast.
+            if (!(std::fabs(gx) < 1.0e6f && std::fabs(gy) < 1.0e6f && std::fabs(gz) < 1.0e6f))
+                continue;
+            std::uint64_t key;
+            if (!pack_key(static_cast<int>(gx), static_cast<int>(gy), static_cast<int>(gz), key))
+                continue;
+
+            // Offset from the voxel centre: small numbers, so the running
+            // sum stays accurate however far the map is from the origin.
+            const float ox = pw.x() - (gx + 0.5f) * voxel;
+            const float oy = pw.y() - (gy + 0.5f) * voxel;
+            const float oz = pw.z() - (gz + 0.5f) * voxel;
+
+            if (sign > 0)
+            {
+                Voxel& vx = voxels_[key];
+                vx.sx += ox;
+                vx.sy += oy;
+                vx.sz += oz;
+                ++vx.n;
+            }
+            else
+            {
+                auto it = voxels_.find(key);
+                if (it == voxels_.end())
+                    continue;
+                Voxel& vx = it->second;
+                if (vx.n <= 1)
+                {
+                    voxels_.erase(it);
+                    continue;
+                }
+                vx.sx -= ox;
+                vx.sy -= oy;
+                vx.sz -= oz;
+                --vx.n;
+            }
+        }
+    }
+    ++revision_;
+}
+
+bool DenseMap::insert_keyframe(std::uint64_t id, const Pose& Twc, DepthFrame frame, bool active)
+{
+    if (frame.empty() || keyframes_.count(id))
+        return false;
+    Entry& e = keyframes_[id];
+    e.frame = std::move(frame);
+    e.Twc = Twc;
+    e.active = active;
+    if (active)
+    {
+        ++num_active_;
+        apply(e, +1);
+    }
+    return true;
+}
+
+bool DenseMap::update_pose(std::uint64_t id, const Pose& Twc)
+{
+    auto it = keyframes_.find(id);
+    if (it == keyframes_.end())
+        return false;
+    Entry& e = it->second;
+
+    const float dt = (Twc.translation() - e.Twc.translation()).norm();
+    const Eigen::Matrix3f dR = e.Twc.linear().transpose() * Twc.linear();
+    const float c = std::min(1.0f, std::max(-1.0f, 0.5f * (dR.trace() - 1.0f)));
+    const float dangle = std::acos(c);
+
+    const bool unchanged = (dt == 0.0f && dangle == 0.0f);
+    if (unchanged || (dt <= cfg_.reintegrate_trans_m && dangle <= rot_threshold_rad_))
+        return false;
+
+    if (!e.active)
+    {
+        e.Twc = Twc;
+        return false;
+    }
+    apply(e, -1);
+    e.Twc = Twc;
+    apply(e, +1);
+    return true;
+}
+
+bool DenseMap::set_active(std::uint64_t id, bool active)
+{
+    auto it = keyframes_.find(id);
+    if (it == keyframes_.end() || it->second.active == active)
+        return false;
+    Entry& e = it->second;
+    if (active)
+    {
+        e.active = true;
+        ++num_active_;
+        apply(e, +1);
+    }
+    else
+    {
+        apply(e, -1);
+        e.active = false;
+        --num_active_;
+    }
+    return true;
+}
+
+bool DenseMap::remove_keyframe(std::uint64_t id)
+{
+    auto it = keyframes_.find(id);
+    if (it == keyframes_.end())
+        return false;
+    if (it->second.active)
+    {
+        apply(it->second, -1);
+        --num_active_;
+    }
+    keyframes_.erase(it);
+    return true;
+}
+
+void DenseMap::clear()
+{
+    if (!voxels_.empty())
+        ++revision_;
+    voxels_.clear();
+    keyframes_.clear();
+    num_active_ = 0;
+}
+
+bool DenseMap::is_active(std::uint64_t id) const
+{
+    auto it = keyframes_.find(id);
+    return it != keyframes_.end() && it->second.active;
+}
+
+std::vector<std::uint64_t> DenseMap::keyframe_ids() const
+{
+    std::vector<std::uint64_t> ids;
+    ids.reserve(keyframes_.size());
+    for (const auto& kv: keyframes_)
+        ids.push_back(kv.first);
+    return ids;
+}
+
+std::size_t DenseMap::extract_points(std::vector<float>& xyz) const
+{
+    xyz.clear();
+    xyz.reserve(voxels_.size() * 3);
+    const std::uint32_t min_n = static_cast<std::uint32_t>(std::max(1, cfg_.min_voxel_points));
+    const float voxel = cfg_.voxel_size_m;
+    const float half = 0.5f * voxel;
+    for (const auto& kv: voxels_)
+    {
+        const Voxel& vx = kv.second;
+        if (vx.n < min_n)
+            continue;
+        int ix, iy, iz;
+        unpack_key(kv.first, ix, iy, iz);
+        const float inv_n = 1.0f / static_cast<float>(vx.n);
+        // Clamp: add/remove rounding can leave the mean offset a hair
+        // outside the voxel.
+        const float ox = std::min(half, std::max(-half, vx.sx * inv_n));
+        const float oy = std::min(half, std::max(-half, vx.sy * inv_n));
+        const float oz = std::min(half, std::max(-half, vx.sz * inv_n));
+        xyz.push_back((static_cast<float>(ix) + 0.5f) * voxel + ox);
+        xyz.push_back((static_cast<float>(iy) + 0.5f) * voxel + oy);
+        xyz.push_back((static_cast<float>(iz) + 0.5f) * voxel + oz);
+    }
+    return xyz.size() / 3;
+}
+
+bool DenseMap::save_ply(const std::string& path) const
+{
+    std::vector<float> xyz;
+    const std::size_t n = extract_points(xyz);
+    std::ofstream out(path, std::ios::binary);
+    if (!out)
+        return false;
+    out << "ply\nformat binary_little_endian 1.0\n"
+        << "element vertex " << n << "\n"
+        << "property float x\nproperty float y\nproperty float z\n"
+        << "end_header\n";
+    out.write(reinterpret_cast<const char*>(xyz.data()),
+              static_cast<std::streamsize>(xyz.size() * sizeof(float)));
+    return static_cast<bool>(out);
+}
+
+} // namespace dense_mapping

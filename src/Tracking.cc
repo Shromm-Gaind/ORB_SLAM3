@@ -128,6 +128,11 @@ Tracking::Tracking(System *pSys, ORBVocabulary* pVoc, FrameDrawer *pFrameDrawer,
         hcfg.descriptor_levels       = settings->nLevels();
         hcfg.multiscale_detection = settings->hybridMultiscale();
         hcfg.min_deficit_fraction = settings->hybridMinDeficit();
+        hcfg.tlm_radius_px              = settings->hybridTlmRadius();
+        hcfg.tlm_hamming_threshold      = settings->hybridTlmHamming();
+        hcfg.tlm_second_best_margin     = settings->hybridTlmMargin();
+        hcfg.tlm_octave_gate            = settings->hybridTlmOctaveGate();
+        hcfg.dormant_store_representative = settings->hybridDormantRep();
         mpHybridFrontend =
             std::make_unique<hybrid_frontend::HybridFrontend>(hcfg);
         mbHybridShadow   = settings->hybridShadow();
@@ -141,11 +146,6 @@ Tracking::Tracking(System *pSys, ORBVocabulary* pVoc, FrameDrawer *pFrameDrawer,
                       << hcfg.reid_hamming_slope_per_frame << "/f, kltMinEig="
                       << hcfg.klt_min_eig_threshold << ")"
                       << std::endl;
-        hcfg.tlm_radius_px              = settings->hybridTlmRadius();
-        hcfg.tlm_hamming_threshold      = settings->hybridTlmHamming();
-        hcfg.tlm_second_best_margin     = settings->hybridTlmMargin();
-        hcfg.tlm_octave_gate            = settings->hybridTlmOctaveGate();
-        hcfg.dormant_store_representative = settings->hybridDormantRep();
     }
     if (settings && settings->hybridTakeover() && !mpHybridFrontend) {
         std::cerr << "[Hybrid] FATAL: takeover requested but frontend not constructed"

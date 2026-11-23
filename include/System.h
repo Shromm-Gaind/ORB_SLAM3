@@ -35,6 +35,7 @@
  #include "ImuTypes.h"
  #include "KeyFrameDatabase.h"
  #include "LocalMapping.h"
+ #include "DenseMapping.h"
  #include "LoopClosing.h"
  #include "MapDrawer.h"
  #include "ORBVocabulary.h"
@@ -152,6 +153,10 @@
          std::vector<MapPoint*> GetTrackedMapPoints();
          std::vector<cv::KeyPoint> GetTrackedKeyPointsUn();
          Atlas* GetAtlas() { return mpAtlas; }
+
+         // Dense mapping thread, or nullptr when DenseMapping.enabled is 0 / absent
+         // in the settings file. Feed it depth with DenseMapping::PushDepth.
+         DenseMapping* GetDenseMapper() { return mpDenseMapper; }
  
          // For debugging
          double GetTimeFromIMUInit();
@@ -209,6 +214,9 @@
          std::thread* mptLocalMapping;
          std::thread* mptLoopClosing;
          std::thread* mptViewer;
+
+         // Optional dense mapper (owns its own thread). nullptr when disabled.
+         DenseMapping* mpDenseMapper = nullptr;
  
          // Reset flag
          std::mutex mMutexReset;

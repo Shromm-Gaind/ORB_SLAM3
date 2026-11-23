@@ -533,13 +533,13 @@ namespace ORB_SLAM3 {
         if(!found) hybridUseRepDesc_ = true;
         hybridMultiscale_ = readParameter<int>(fSettings, "Hybrid.multiscale", found, false) != 0;
         if(!found) hybridMultiscale_ = true;
-        hybridMinDeficit_ = readParameter<float>(fSettings, "Hybrid.minDeficitFraction", found, false) != 0;
-        if(!found) hybridMinDeficit_ = true;
-        hybridTlmRadius_ = readParameter<float>(fSettings, "Hybrid.tlmRadius", found, false) != 0;
+        hybridMinDeficit_ = readParameter<float>(fSettings, "Hybrid.minDeficitFraction", found, false);
+        if(!found) hybridMinDeficit_ = 0.0f;
+        hybridTlmRadius_ = readParameter<float>(fSettings, "Hybrid.tlmRadius", found, false);
         if(!found) hybridTlmRadius_ = 3.0f;
-        hybridTlmHamming_ = readParameter<int>(fSettings, "Hybrid.tlmHamming", found, false) != 0;
+        hybridTlmHamming_ = readParameter<int>(fSettings, "Hybrid.tlmHamming", found, false);
         if(!found) hybridTlmHamming_ = 50;
-        hybridTlmMargin_ = readParameter<int>(fSettings, "Hybrid.tlmMargin", found, false) != 0;
+        hybridTlmMargin_ = readParameter<int>(fSettings, "Hybrid.tlmMargin", found, false);
         if(!found) hybridTlmMargin_ = 0;
         hybridTlmOctaveGate_ = readParameter<int>(fSettings, "Hybrid.tlmOctaveGate", found, false) != 0;
         if(!found) hybridTlmOctaveGate_ = true;

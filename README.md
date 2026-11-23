@@ -73,6 +73,8 @@ src/TrackingHybrid.cc               identity association, Step 5b, lifecycle syn
 src/ORBextractor.cc                 Shi–Tomasi path beside stock FAST
 src/ORBmatcherBruteForce.cc         brute-force loop-closing matcher
 src/LoopClosing.cc                  upstream fix, Sim3 threshold, diagnostics
+include/DenseMap.h, src/DenseMap.cc           keyframe-anchored voxel map (Eigen only)
+include/DenseMapping.h, src/DenseMapping.cc   dense mapping thread (Atlas polling, depth pairing)
 Vocabulary/train_vocab.cc           offline DBoW2 vocabulary training
 Tests/                              unit tests (GoogleTest) and Python parity dump
 Examples/ROS2/...                   stereo ROS 2 node
@@ -191,6 +193,47 @@ so the frontend and extractor cannot disagree.
 
 A reference configuration for the simulator rig is in
 `Examples/Stereo/godot_auv_sim.yaml`. `<!-- TODO: path -->`
+
+## Dense mapping
+
+Optional, off by default, and independent of the hybrid frontend: it reads the
+Atlas and never touches tracking, local mapping or loop closing.
+
+Each keyframe keeps its own decimated depth image. The dense map is a sparse
+voxel grid holding every keyframe's depth back-projected through that
+keyframe's *current* pose. When a pose changes (local BA, loop closure, map
+merge) the keyframe's points are taken out of the grid and put back at the new
+pose; a culled keyframe is removed; keyframes of a non-current Atlas map keep
+their depth but are left out of the grid. The output is one point per occupied
+voxel (the centroid of the points in it).
+
+The caller supplies depth with `System::GetDenseMapper()->PushDepth(depth, t)`,
+where `depth` is registered to the left image given to `TrackStereo` with the
+same timestamp `t` (`CV_32FC1` metres with NaN invalid, or `CV_16UC1`
+millimetres with 0 invalid). `GetDenseMapper()` returns `nullptr` when the
+feature is off. `GetCloud()` returns the points in the ORB-SLAM3 world frame.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `DenseMapping.enabled` | 0 | Master switch. 0 or absent: no thread is started and nothing changes. |
+| `DenseMapping.decimation` | 4 | Keep one depth pixel per N×N block |
+| `DenseMapping.minDepth` / `maxDepth` | 0.2 / 8.0 | Accepted depth range, m |
+| `DenseMapping.voxelSize` | 0.05 | Voxel edge, m |
+| `DenseMapping.minVoxelPoints` | 1 | Points a voxel needs before it is output |
+| `DenseMapping.reintegrateTrans` | 0.02 | Re-integrate a keyframe whose pose moved more than this, m |
+| `DenseMapping.reintegrateRotDeg` | 0.25 | ... or rotated more than this, degrees |
+| `DenseMapping.depthBufferFrames` | 32 | Recent depth frames held while waiting for their keyframe |
+| `DenseMapping.syncTolerance` | 0.005 | Largest depth-to-keyframe timestamp difference, s |
+| `DenseMapping.pollPeriodMs` | 50 | Atlas polling period |
+| `DenseMapping.maxReintegrationsPerCycle` | 20 | Bounds the work per cycle after a loop closure |
+| `DenseMapping.savePath` | "" | If set, a binary PLY of the dense cloud is written at shutdown |
+
+With `System.Verbose: 1` a `[Dense]` line is printed every few seconds while
+the map is changing. `no_depth` counts keyframes for which no depth image with
+a matching timestamp arrived.
+
+This is a point map of observed surfaces only: it has no free-space
+information, so it is not yet an occupancy grid.
 
 ## Reproducing the thesis configurations
 

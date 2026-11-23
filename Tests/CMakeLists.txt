@@ -178,6 +178,19 @@ target_include_directories(test_SpatialDescriptorMatcher PRIVATE ${HYBRID_MODULE
 target_link_libraries(test_SpatialDescriptorMatcher PRIVATE ${HYBRID_GTEST_LIBS})
 add_test(NAME SpatialDescriptorMatcher COMMAND test_SpatialDescriptorMatcher)
 
+# ---- DenseMap tests (need Eigen only; no ORB-SLAM3, OpenCV or Pangolin)
+find_package(Eigen3 QUIET)
+if(Eigen3_FOUND)
+    add_executable(test_DenseMap
+        test_DenseMap.cc
+        ${HYBRID_MODULE_DIR}/src/DenseMap.cc)
+    target_include_directories(test_DenseMap PRIVATE ${HYBRID_MODULE_DIR}/include)
+    target_link_libraries(test_DenseMap PRIVATE ${HYBRID_GTEST_LIBS} Eigen3::Eigen)
+    add_test(NAME DenseMap COMMAND test_DenseMap)
+else()
+    message(STATUS "Eigen3 not found; skipping test_DenseMap")
+endif()
+
 # ---- HybridFrontend tests (need OpenCV; other targets stay OpenCV-free)
 # Preferred: the OpenCVConfig.cmake that ORB-SLAM3's own build already
 # requires. Fallback: pkg-config (covers minimal environments that have

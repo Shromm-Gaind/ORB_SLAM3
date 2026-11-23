@@ -1,0 +1,180 @@
+/**
+ * This file is part of ORB-SLAM3
+ *
+ * Copyright (C) 2017-2021 Carlos Campos, Richard Elvira, Juan J. Gómez Rodríguez, José M.M. Montiel and Juan D. Tardós,
+ * University of Zaragoza. Copyright (C) 2014-2016 Raúl Mur-Artal, José M.M. Montiel and Juan D. Tardós, University of
+ * Zaragoza.
+ *
+ * Modifications Copyright (C) 2026 Shromm Gaind.
+ * Added 2026: keyframe-anchored dense map built from depth images.
+ *
+ * ORB-SLAM3 is free software: you can redistribute it and/or modify it under the terms of the GNU General Public
+ * License as published by the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * ORB-SLAM3 is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even
+ * the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License along with ORB-SLAM3.
+ * If not, see <http://www.gnu.org/licenses/>.
+ */
+
+// Keyframe-anchored dense map.
+//
+// Each keyframe keeps its own decimated depth image. The world map is a
+// sparse voxel grid holding the sum of every active keyframe's depth,
+// back-projected through that keyframe's CURRENT pose. Because the depth
+// stays attached to the keyframe, a pose correction (local BA, loop
+// closure, map merge) is handled by taking that keyframe's points out of
+// the grid at the old pose and putting them back at the new one. Nothing
+// is ever baked into world coordinates permanently.
+//
+// This module depends only on Eigen and the standard library, so it is
+// unit-testable without ORB-SLAM3, OpenCV or Pangolin. It is NOT
+// thread-safe; DenseMapping (the ORB-SLAM3 glue) serialises access.
+
+#pragma once
+
+#include <Eigen/Core>
+#include <Eigen/Geometry>
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace dense_mapping {
+
+struct DenseConfig {
+    // Master switch. When false nothing is constructed and no thread runs.
+    bool enabled = false;
+
+    // ---- Depth intake ----
+    int decimation = 4;          // keep one depth pixel in every N x N block
+    float min_depth_m = 0.2f;    // depths outside [min, max] are dropped
+    float max_depth_m = 8.0f;
+
+    // ---- Voxel grid ----
+    float voxel_size_m = 0.05f;
+    int min_voxel_points = 1;    // a voxel is output once it holds this many points
+
+    // ---- Pose-change handling ----
+    // A keyframe is re-integrated when its pose has moved by more than
+    // either threshold since it was last integrated. Zero means "on any
+    // change at all".
+    float reintegrate_trans_m = 0.02f;
+    float reintegrate_rot_deg = 0.25f;
+
+    // ---- Thread layer (used by DenseMapping, ignored by DenseMap) ----
+    int depth_buffer_frames = 32;          // recent depth frames kept for keyframe matching
+    double depth_sync_tolerance_s = 0.005; // max |t_depth - t_keyframe|
+    int poll_period_ms = 50;               // how often the Atlas is polled
+    int max_reintegrations_per_cycle = 20; // bounds the work done after a loop closure
+    std::string save_path;                 // PLY written at shutdown; empty = do not save
+};
+
+struct Intrinsics {
+    float fx = 0.0f, fy = 0.0f, cx = 0.0f, cy = 0.0f;
+};
+
+// A decimated depth image, stored as millimetres (0 = invalid). 16 bits
+// per pixel keeps a 960x600 frame at decimation 4 to 72 kB, so thousands
+// of keyframes fit in memory. Grid cell (r, c) is source pixel
+// (offset + r*stride, offset + c*stride), back-projected with the
+// source camera's intrinsics K.
+struct DepthFrame {
+    int width = 0;
+    int height = 0;
+    int stride = 1;
+    int offset = 0;
+    Intrinsics K;
+    std::vector<std::uint16_t> depth_mm;
+    std::size_t valid = 0; // number of non-zero entries
+
+    bool empty() const noexcept { return valid == 0; }
+};
+
+// Build a DepthFrame from a 32-bit float image in metres (NaN, inf and
+// non-positive values are invalid). row_step_bytes is the distance in
+// bytes between the starts of consecutive rows.
+DepthFrame decimate_depth_f32(const float* data, int width, int height, std::size_t row_step_bytes,
+                              const Intrinsics& K, const DenseConfig& cfg);
+
+// Same, from a 16-bit unsigned image in millimetres (0 is invalid).
+DepthFrame decimate_depth_u16(const std::uint16_t* data, int width, int height, std::size_t row_step_bytes,
+                              const Intrinsics& K, const DenseConfig& cfg);
+
+// T_world_camera
+using Pose = Eigen::Isometry3f;
+
+class DenseMap {
+public:
+    explicit DenseMap(const DenseConfig& cfg);
+
+    // Store a keyframe's depth and, if active, integrate it at pose Twc.
+    // Returns false (and changes nothing) if the id is already present
+    // or the frame holds no valid depth.
+    bool insert_keyframe(std::uint64_t id, const Pose& Twc, DepthFrame frame, bool active = true);
+
+    // Record a keyframe's latest pose. If it moved beyond the configured
+    // thresholds, an active keyframe is taken out of the grid and put
+    // back at the new pose. Returns true iff the grid was changed.
+    bool update_pose(std::uint64_t id, const Pose& Twc);
+
+    // An inactive keyframe keeps its depth but contributes nothing to the
+    // grid (used for keyframes that belong to a map other than the
+    // current one). Returns true iff the state changed.
+    bool set_active(std::uint64_t id, bool active);
+
+    // Remove a keyframe and its contribution. Returns true iff it existed.
+    bool remove_keyframe(std::uint64_t id);
+
+    void clear();
+
+    bool has_keyframe(std::uint64_t id) const { return keyframes_.count(id) != 0; }
+    bool is_active(std::uint64_t id) const;
+    std::vector<std::uint64_t> keyframe_ids() const;
+
+    std::size_t num_keyframes() const noexcept { return keyframes_.size(); }
+    std::size_t num_active_keyframes() const noexcept { return num_active_; }
+    std::size_t num_voxels() const noexcept { return voxels_.size(); }
+
+    // Incremented every time the grid contents change.
+    std::uint64_t revision() const noexcept { return revision_; }
+
+    // One point per voxel that holds at least min_voxel_points points: the
+    // centroid of the points that fell in it. Output is x0,y0,z0,x1,...
+    // in world coordinates. Returns the number of points.
+    std::size_t extract_points(std::vector<float>& xyz) const;
+
+    // Write extract_points() as a binary little-endian PLY.
+    bool save_ply(const std::string& path) const;
+
+    const DenseConfig& config() const noexcept { return cfg_; }
+
+private:
+    struct Voxel {
+        // Sum of point offsets from the voxel centre, and the point count.
+        float sx = 0.0f, sy = 0.0f, sz = 0.0f;
+        std::uint32_t n = 0;
+    };
+    struct Entry {
+        DepthFrame frame;
+        Pose Twc = Pose::Identity();
+        bool active = false;
+    };
+
+    // sign = +1 adds the keyframe's points to the grid, -1 removes them.
+    void apply(const Entry& e, int sign);
+
+    DenseConfig cfg_;
+    float inv_voxel_;
+    float rot_threshold_rad_;
+    std::unordered_map<std::uint64_t, Voxel> voxels_;
+    std::unordered_map<std::uint64_t, Entry> keyframes_;
+    std::size_t num_active_ = 0;
+    std::uint64_t revision_ = 0;
+};
+
+} // namespace dense_mapping
