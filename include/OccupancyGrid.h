@@ -84,7 +84,10 @@ public:
 
     // Centres of all voxels in the given state, as x0,y0,z0,x1,...
     // Returns the number of voxels. `which` must be Free or Occupied.
-    std::size_t extract(Occupancy which, std::vector<float>& xyz) const;
+    // keep_one_in > 1 thins the output for display: about one voxel in that
+    // many is returned, always the same ones, so the picture does not
+    // flicker from one call to the next.
+    std::size_t extract(Occupancy which, std::vector<float>& xyz, std::uint32_t keep_one_in = 1) const;
 
     // Number of stored (observed) voxels in each state.
     void count(std::size_t& free_voxels, std::size_t& occupied_voxels) const;

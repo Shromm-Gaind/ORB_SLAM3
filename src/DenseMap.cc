@@ -374,15 +374,19 @@ std::vector<std::uint64_t> DenseMap::keyframe_ids() const
     return ids;
 }
 
-std::size_t DenseMap::extract_points(std::vector<float>& xyz) const
+std::size_t DenseMap::extract_points(std::vector<float>& xyz, std::uint32_t keep_one_in) const
 {
+    const std::uint64_t k = std::max<std::uint32_t>(1, keep_one_in);
     xyz.clear();
-    xyz.reserve(voxels_.size() * 3);
+    xyz.reserve(voxels_.size() / k * 3);
     const std::uint32_t min_n = static_cast<std::uint32_t>(std::max(1, cfg_.min_voxel_points));
     const float voxel = cfg_.voxel_size_m;
     const float half = 0.5f * voxel;
     for (const auto& kv: voxels_)
     {
+        // Chosen by the voxel's key alone, so the same voxels every call.
+        if (k > 1 && ((kv.first * 0x9E3779B97F4A7C15ull) >> 32) % k != 0)
+            continue;
         const Voxel& vx = kv.second;
         if (vx.n < min_n)
             continue;

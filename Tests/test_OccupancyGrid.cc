@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <fstream>
+#include <functional>
 #include <random>
 #include <vector>
 
@@ -483,4 +484,36 @@ TEST(DenseMapOccupancy, ClearEmptiesBoth)
     m.clear();
     EXPECT_EQ(m.num_voxels(), 0u);
     EXPECT_EQ(m.occupancy()->num_blocks(), 0u);
+}
+
+// Thinned extraction (for display) returns a stable subset of about 1/k.
+TEST(DenseMapOccupancy, ThinnedExtractionIsAStableSubset)
+{
+    DenseConfig cfg = occConfig();
+    cfg.decimation = 2;
+    DenseMap m(cfg);
+    ASSERT_TRUE(m.insert_keyframe(1, Pose::Identity(), frameOf(wavyDepth(7), cfg)));
+
+    auto asSet = [](const std::vector<float>& xyz) {
+        Points pts(xyz.size() / 3);
+        for (std::size_t i = 0; i < pts.size(); ++i)
+            pts[i] = {xyz[3 * i], xyz[3 * i + 1], xyz[3 * i + 2]};
+        std::sort(pts.begin(), pts.end());
+        return pts;
+    };
+    auto check = [&](const std::function<std::size_t(std::vector<float>&, std::uint32_t)>& get) {
+        std::vector<float> all, thin, again;
+        const std::size_t n = get(all, 1);
+        const std::size_t k = get(thin, 4);
+        get(again, 4);
+        ASSERT_GT(n, 1000u);
+        EXPECT_GT(k, n / 6);
+        EXPECT_LT(k, n / 3);
+        const Points a = asSet(all), t = asSet(thin);
+        EXPECT_TRUE(std::includes(a.begin(), a.end(), t.begin(), t.end()));
+        EXPECT_EQ(t, asSet(again));
+    };
+    check([&](std::vector<float>& xyz, std::uint32_t k) { return m.extract_points(xyz, k); });
+    check([&](std::vector<float>& xyz, std::uint32_t k) { return m.occupancy()->extract(Occupancy::Free, xyz, k); });
+    check([&](std::vector<float>& xyz, std::uint32_t k) { return m.occupancy()->extract(Occupancy::Occupied, xyz, k); });
 }

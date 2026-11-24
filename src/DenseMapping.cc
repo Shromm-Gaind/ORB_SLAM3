@@ -600,12 +600,12 @@ void DenseMapping::Step()
     }
 }
 
-std::size_t DenseMapping::GetCloud(std::vector<float>& xyz, std::uint64_t* revision)
+std::size_t DenseMapping::GetCloud(std::vector<float>& xyz, std::uint64_t* revision, std::uint32_t keepOneIn)
 {
     std::lock_guard<std::mutex> lock(mMutexMap);
     if (revision)
         *revision = mMap.revision();
-    return mMap.extract_points(xyz);
+    return mMap.extract_points(xyz, keepOneIn);
 }
 
 std::uint64_t DenseMapping::GetRevision()
@@ -671,7 +671,7 @@ std::string DenseMapping::StatusLine()
 }
 
 std::size_t DenseMapping::GetOccupancy(dense_mapping::Occupancy which, std::vector<float>& xyz,
-                                       std::uint64_t* revision)
+                                       std::uint64_t* revision, std::uint32_t keepOneIn)
 {
     std::lock_guard<std::mutex> lock(mMutexMap);
     if (revision)
@@ -681,7 +681,7 @@ std::size_t DenseMapping::GetOccupancy(dense_mapping::Occupancy which, std::vect
         xyz.clear();
         return 0;
     }
-    return mMap.occupancy()->extract(which, xyz);
+    return mMap.occupancy()->extract(which, xyz, keepOneIn);
 }
 
 dense_mapping::Occupancy DenseMapping::QueryOccupancy(const Eigen::Vector3f& pWorld)

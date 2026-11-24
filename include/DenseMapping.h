@@ -133,7 +133,9 @@ public:
 
     // Copy out the dense cloud of the current map as x,y,z triples in the
     // ORB-SLAM3 world frame. Returns the number of points.
-    std::size_t GetCloud(std::vector<float>& xyz, std::uint64_t* revision = nullptr);
+    // keepOneIn > 1 returns about one voxel in that many (always the same
+    // ones), for display; GetOccupancy takes it too.
+    std::size_t GetCloud(std::vector<float>& xyz, std::uint64_t* revision = nullptr, std::uint32_t keepOneIn = 1);
 
     // Changes whenever the cloud does; lets a publisher skip unchanged maps.
     std::uint64_t GetRevision();
@@ -150,7 +152,7 @@ public:
     // current map, as x,y,z triples in the ORB-SLAM3 world frame. Returns
     // the number of voxels; 0 when the grid is off.
     std::size_t GetOccupancy(dense_mapping::Occupancy which, std::vector<float>& xyz,
-                             std::uint64_t* revision = nullptr);
+                             std::uint64_t* revision = nullptr, std::uint32_t keepOneIn = 1);
 
     // State of the voxel containing a point given in the ORB-SLAM3 world
     // frame. Unknown when the grid is off or the voxel was never observed.

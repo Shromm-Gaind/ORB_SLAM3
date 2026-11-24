@@ -213,7 +213,10 @@ public:
     // One point per voxel that holds at least min_voxel_points points: the
     // centroid of the points that fell in it. Output is x0,y0,z0,x1,...
     // in world coordinates. Returns the number of points.
-    std::size_t extract_points(std::vector<float>& xyz) const;
+    // keep_one_in > 1 thins the output for display: about one voxel in that
+    // many is returned, always the same ones, so the picture does not
+    // flicker from one call to the next.
+    std::size_t extract_points(std::vector<float>& xyz, std::uint32_t keep_one_in = 1) const;
 
     // Write extract_points() as a binary little-endian PLY.
     bool save_ply(const std::string& path) const;

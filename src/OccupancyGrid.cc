@@ -292,8 +292,9 @@ float OccupancyGrid::probability(const Eigen::Vector3f& p) const
     return 1.0f / (1.0f + std::exp(-log_odds(*c)));
 }
 
-std::size_t OccupancyGrid::extract(Occupancy which, std::vector<float>& xyz) const
+std::size_t OccupancyGrid::extract(Occupancy which, std::vector<float>& xyz, std::uint32_t keep_one_in) const
 {
+    const std::uint64_t k = std::max<std::uint32_t>(1, keep_one_in);
     xyz.clear();
     if (which == Occupancy::Unknown)
         return 0;
@@ -302,9 +303,13 @@ std::size_t OccupancyGrid::extract(Occupancy which, std::vector<float>& xyz) con
         int bx, by, bz;
         unpack_block(kv.first, bx, by, bz);
         const Block& b = kv.second;
+        // Chosen by block and cell index alone, so the same voxels every call.
+        const std::uint64_t seed = kv.first * 0x9E3779B97F4A7C15ull;
         for (int i = 0; i < kBlockCells; ++i)
         {
             if (classify(b.cells[static_cast<std::size_t>(i)]) != which)
+                continue;
+            if (k > 1 && (((seed + static_cast<std::uint64_t>(i)) * 0xBF58476D1CE4E5B9ull) >> 32) % k != 0)
                 continue;
             const int lx = i >> (2 * kBlockBits);
             const int ly = (i >> kBlockBits) & (kBlockSide - 1);

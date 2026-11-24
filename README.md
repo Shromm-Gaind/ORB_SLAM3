@@ -80,6 +80,7 @@ include/PoseBuffer.h                          tracked-pose history for motion co
 Examples/ROS2/orbslam3_ros2_occupancy.patch   occupancy topics for the stereo ROS 2 node
 Examples/ROS2/orbslam3_ros2_fusion.patch      second depth camera for the stereo ROS 2 node
 Examples/ROS2/orbslam3_ros2_publish_throttle.patch   map publishing that scales with map size
+Examples/ROS2/orbslam3_ros2_publish_budget.patch     point budget for the published map topics
 Vocabulary/train_vocab.cc           offline DBoW2 vocabulary training
 Tests/                              unit tests (GoogleTest) and Python parity dump
 Examples/ROS2/...                   stereo ROS 2 node
@@ -274,7 +275,12 @@ These topics carry the whole map, so each publish costs time proportional to
 its size, and the dense mapper waits while the map is being read. With
 `Examples/ROS2/orbslam3_ros2_publish_throttle.patch` the node spends at most
 a fraction `dense_publish_max_duty` (default 0.1) of wall time publishing:
-the interval between publishes grows with the map. They are for looking at;
+the interval between publishes grows with the map. With
+`Examples/ROS2/orbslam3_ros2_publish_budget.patch` (apply after the throttle
+patch) each topic is also thinned to at most `dense_publish_max_points`
+points (default 1000000, 0 = no limit), always keeping the same voxels, so
+RViz's load stays bounded. The map and the saved PLY files are never
+thinned. They are for looking at;
 a planner should call `QueryOccupancy` instead. `free_voxels` is by far the
 largest (millions of points); leave it unsubscribed unless you need it.
 
