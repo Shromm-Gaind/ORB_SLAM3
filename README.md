@@ -82,6 +82,7 @@ Examples/ROS2/orbslam3_ros2_fusion.patch      second depth camera for the stereo
 Examples/ROS2/orbslam3_ros2_publish_throttle.patch   map publishing that scales with map size
 Examples/ROS2/orbslam3_ros2_publish_budget.patch     point budget for the published map topics
 Examples/ROS2/orbslam3_ros2_publish_duty.patch       raises the publishing share to 25%
+Examples/ROS2/orbslam3_ros2_publish_timing.patch     logs where publishing time goes
 Vocabulary/train_vocab.cc           offline DBoW2 vocabulary training
 Tests/                              unit tests (GoogleTest) and Python parity dump
 Examples/ROS2/...                   stereo ROS 2 node

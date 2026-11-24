@@ -419,6 +419,22 @@ DenseMapping::Pairing DenseMapping::PairDepth(int sensor, double tKeyFrame, dens
     return Pairing::Ready;
 }
 
+std::unique_lock<std::mutex> DenseMapping::LockForRead()
+{
+    ++mReadersWaiting;
+    std::unique_lock<std::mutex> lock(mMutexMap);
+    --mReadersWaiting;
+    return lock;
+}
+
+void DenseMapping::LetReadersIn()
+{
+    // A reader stops counting as waiting once it holds the lock, so when
+    // this returns the mapper's next lock() queues behind it.
+    while (mReadersWaiting.load() > 0 && !mbFinishRequested)
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+}
+
 void DenseMapping::Step()
 {
     // ---- 1. Snapshot every good keyframe in the Atlas ----
@@ -539,7 +555,7 @@ void DenseMapping::Step()
                 mStats.motion_uncompensated += p.uncompensated;
             }
         }
-        std::this_thread::yield(); // let a waiting reader in
+        LetReadersIn();
     }
 
     // ---- 4. Existing keyframes: follow map membership and pose changes ----
@@ -596,13 +612,13 @@ void DenseMapping::Step()
             }
         }
         if (worked)
-            std::this_thread::yield();
+            LetReadersIn();
     }
 }
 
 std::size_t DenseMapping::GetCloud(std::vector<float>& xyz, std::uint64_t* revision, std::uint32_t keepOneIn)
 {
-    std::lock_guard<std::mutex> lock(mMutexMap);
+    const std::unique_lock<std::mutex> lock = LockForRead();
     if (revision)
         *revision = mMap.revision();
     return mMap.extract_points(xyz, keepOneIn);
@@ -610,7 +626,7 @@ std::size_t DenseMapping::GetCloud(std::vector<float>& xyz, std::uint64_t* revis
 
 std::uint64_t DenseMapping::GetRevision()
 {
-    std::lock_guard<std::mutex> lock(mMutexMap);
+    const std::unique_lock<std::mutex> lock = LockForRead();
     return mMap.revision();
 }
 
@@ -618,7 +634,7 @@ DenseMapping::Stats DenseMapping::GetStats()
 {
     Stats s;
     {
-        std::lock_guard<std::mutex> lock(mMutexMap);
+        const std::unique_lock<std::mutex> lock = LockForRead();
         s = mStats;
         s.keyframes = mMap.num_keyframes();
         s.active_keyframes = mMap.num_active_keyframes();
@@ -673,7 +689,7 @@ std::string DenseMapping::StatusLine()
 std::size_t DenseMapping::GetOccupancy(dense_mapping::Occupancy which, std::vector<float>& xyz,
                                        std::uint64_t* revision, std::uint32_t keepOneIn)
 {
-    std::lock_guard<std::mutex> lock(mMutexMap);
+    const std::unique_lock<std::mutex> lock = LockForRead();
     if (revision)
         *revision = mMap.revision();
     if (!mMap.occupancy())
@@ -686,19 +702,19 @@ std::size_t DenseMapping::GetOccupancy(dense_mapping::Occupancy which, std::vect
 
 dense_mapping::Occupancy DenseMapping::QueryOccupancy(const Eigen::Vector3f& pWorld)
 {
-    std::lock_guard<std::mutex> lock(mMutexMap);
+    const std::unique_lock<std::mutex> lock = LockForRead();
     return mMap.occupancy() ? mMap.occupancy()->query(pWorld) : dense_mapping::Occupancy::Unknown;
 }
 
 bool DenseMapping::SaveOccupancyPLY(const std::string& path)
 {
-    std::lock_guard<std::mutex> lock(mMutexMap);
+    const std::unique_lock<std::mutex> lock = LockForRead();
     return mMap.occupancy() && mMap.occupancy()->save_ply(path);
 }
 
 bool DenseMapping::SavePLY(const std::string& path)
 {
-    std::lock_guard<std::mutex> lock(mMutexMap);
+    const std::unique_lock<std::mutex> lock = LockForRead();
     return mMap.save_ply(path);
 }
 

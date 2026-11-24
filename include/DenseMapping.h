@@ -195,6 +195,13 @@ private:
 
     // The map and its bookkeeping.
     std::mutex mMutexMap;
+    // std::mutex is not fair: the mapper releases and retakes the map lock
+    // back to back for a whole cycle, and a reader blocked on it would
+    // otherwise only get in when the cycle ends. Readers announce themselves
+    // (LockForRead) and the mapper steps aside between scans (LetReadersIn).
+    std::atomic<int> mReadersWaiting{0};
+    std::unique_lock<std::mutex> LockForRead();
+    void LetReadersIn();
     dense_mapping::DenseMap mMap;
     // Per keyframe, one bit per sensor: set once that sensor's depth has
     // been integrated or given up on.

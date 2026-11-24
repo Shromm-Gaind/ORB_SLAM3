@@ -1,0 +1,44 @@
+--- a/src/stereo/stereo-slam-node.cpp
++++ b/src/stereo/stereo-slam-node.cpp
+@@ -306,6 +306,11 @@
+         return;
+     }
+     bool published = false;
++    size_t points_sent = 0;
++    double fetch_ms = 0.0;
++    const auto ms_since = [](std::chrono::steady_clock::time_point t) {
++        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
++    };
+     // One revision check per tick covers all dense topics: each is republished
+     // when the map changed, or when it has just gained a subscriber.
+     const uint64_t revision = dense_mapper_->GetRevision();
+@@ -327,6 +332,7 @@
+         {
+             return;
+         }
++        const auto fetch_start = std::chrono::steady_clock::now();
+         size_t n = fetch(dense_xyz_, keep_one_in);
+         if (dense_publish_max_points_ > 0)
+         {
+@@ -343,6 +349,8 @@
+                 }
+             }
+         }
++        fetch_ms += ms_since(fetch_start);
++        points_sent += n;
+         std::vector<uint8_t> data(n * 3 * sizeof(float));
+         float* dst = reinterpret_cast<float*>(data.data());
+         for (size_t i = 0; i < n; ++i)
+@@ -371,6 +379,12 @@
+     if (published)
+     {
+         const auto spent = std::chrono::steady_clock::now() - tick_start;
++        // Where the time goes, every 10 s: reading the map (which includes
++        // waiting for the mapper) versus building and sending the messages.
++        static rclcpp::Clock steady_clock(RCL_STEADY_TIME);
++        RCLCPP_INFO_THROTTLE(this->get_logger(), steady_clock, 10000,
++                             "Dense publish: %zu points, %.0f ms reading the map, %.0f ms in total", points_sent,
++                             fetch_ms, ms_since(tick_start));
+         dense_next_publish_ = tick_start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                                spent / dense_publish_max_duty_);
+     }
