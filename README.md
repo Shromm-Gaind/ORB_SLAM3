@@ -83,6 +83,7 @@ Examples/ROS2/orbslam3_ros2_publish_throttle.patch   map publishing that scales 
 Examples/ROS2/orbslam3_ros2_publish_budget.patch     point budget for the published map topics
 Examples/ROS2/orbslam3_ros2_publish_duty.patch       raises the publishing share to 25%
 Examples/ROS2/orbslam3_ros2_publish_timing.patch     logs where publishing time goes
+Examples/ROS2/orbslam3_ros2_release_build.patch      builds the node optimised by default
 Vocabulary/train_vocab.cc           offline DBoW2 vocabulary training
 Tests/                              unit tests (GoogleTest) and Python parity dump
 Examples/ROS2/...                   stereo ROS 2 node
@@ -283,7 +284,10 @@ the interval between publishes grows with the map. With
 patch) each topic is also thinned to at most `dense_publish_max_points`
 points (default 1000000, 0 = no limit), always keeping the same voxels, so
 RViz's load stays bounded. The map and the saved PLY files are never
-thinned. They are for looking at;
+thinned. Build the node optimised
+(`orbslam3_ros2_release_build.patch`, or `--cmake-args
+-DCMAKE_BUILD_TYPE=Release`): colcon's default is no optimisation, which
+made converting the points for a message take 1.8 s per million. They are for looking at;
 a planner should call `QueryOccupancy` instead. `free_voxels` is by far the
 largest (millions of points); leave it unsubscribed unless you need it.
 
