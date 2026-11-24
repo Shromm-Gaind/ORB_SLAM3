@@ -40,6 +40,15 @@
      //   LOCAL_BA        one Optimizer::LocalBundleAdjustment / LocalInertialBA call
      //   LC_DETECTION    one LoopClosing::NewDetectCommonRegions() call; nothing is
      //                   recorded when loop closing is switched off
+     //   DENSE_INTEGRATE    integrating one new keyframe's depth into the dense
+     //                      map: cloud, plus ray casting when the occupancy grid
+     //                      is on (one sample per keyframe integrated)
+     //   DENSE_REINTEGRATE  taking one keyframe out of the dense map and putting
+     //                      it back after its pose changed (one sample per
+     //                      re-integration; pose checks that change nothing are
+     //                      not counted)
+     //                   Both run on the dense mapping thread, not on tracking,
+     //                   and record nothing when dense mapping is switched off.
      //
      // Recording costs two clock reads and one vector push_back per sample.
      class Timing {
@@ -50,7 +59,9 @@
              MAPPING_THREAD = 2,
              LOCAL_BA = 3,
              LC_DETECTION = 4,
-             NUM_STAGES = 5
+             DENSE_INTEGRATE = 5,
+             DENSE_REINTEGRATE = 6,
+             NUM_STAGES = 7
          };
  
          typedef std::chrono::steady_clock::time_point TimePoint;

@@ -31,6 +31,7 @@
 #include "Atlas.h"
 #include "KeyFrame.h"
 #include "Map.h"
+#include "Timing.h"
 #include "Verbose.h"
 
 namespace ORB_SLAM3 {
@@ -305,8 +306,12 @@ void DenseMapping::Step()
 
         if (found)
         {
+            const Timing::TimePoint tStart = Timing::Now();
             if (mMap.insert_keyframe(id, s.Twc, std::move(frame), s.current))
+            {
+                Timing::Add(Timing::DENSE_INTEGRATE, Timing::MsSince(tStart));
                 ++mStats.integrated;
+            }
             else
                 msNoDepth.insert(id); // image held no valid depth
         }
@@ -341,8 +346,10 @@ void DenseMapping::Step()
             continue;
         // Inactive keyframes take the new pose without touching the grid,
         // so update first and activate second.
+        const Timing::TimePoint tStart = Timing::Now();
         if (mMap.update_pose(id, s.Twc))
         {
+            Timing::Add(Timing::DENSE_REINTEGRATE, Timing::MsSince(tStart));
             ++mStats.reintegrated;
             --budget;
         }

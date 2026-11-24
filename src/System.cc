@@ -206,7 +206,8 @@ void Timing::Add(eStage stage, double ms)
 void Timing::PrintSummary()
 {
     static const char* const vNames[NUM_STAGES] =
-        {"Front-End Tracking", "Keyframe Creation", "Mapping Thread", "Local BA", "LC Detection"};
+        {"Front-End Tracking", "Keyframe Creation", "Mapping Thread", "Local BA", "LC Detection",
+         "Dense Integration", "Dense Re-integrate"};
 
     std::vector<double> vvSamples[NUM_STAGES];
     double wallSeconds = 0.0;
