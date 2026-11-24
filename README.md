@@ -74,7 +74,9 @@ src/ORBextractor.cc                 Shi–Tomasi path beside stock FAST
 src/ORBmatcherBruteForce.cc         brute-force loop-closing matcher
 src/LoopClosing.cc                  upstream fix, Sim3 threshold, diagnostics
 include/DenseMap.h, src/DenseMap.cc           keyframe-anchored voxel map (Eigen only)
+include/OccupancyGrid.h, src/OccupancyGrid.cc ray-cast occupancy grid (Eigen only)
 include/DenseMapping.h, src/DenseMapping.cc   dense mapping thread (Atlas polling, depth pairing)
+Examples/ROS2/orbslam3_ros2_occupancy.patch   occupancy topics for the stereo ROS 2 node
 Vocabulary/train_vocab.cc           offline DBoW2 vocabulary training
 Tests/                              unit tests (GoogleTest) and Python parity dump
 Examples/ROS2/...                   stereo ROS 2 node
@@ -232,8 +234,40 @@ With `System.Verbose: 1` a `[Dense]` line is printed every few seconds while
 the map is changing. `no_depth` counts keyframes for which no depth image with
 a matching timestamp arrived.
 
-This is a point map of observed surfaces only: it has no free-space
-information, so it is not yet an occupancy grid.
+### Occupancy grid
+
+With `DenseMapping.occupancy: 1` the same thread also keeps a 3-D occupancy
+grid. Each depth pixel is a ray from the camera centre: the voxel at its end
+is observed occupied, the voxels it crosses are observed free, and a voxel no
+ray has touched is unknown. One keyframe votes at most once per voxel, and
+occupied wins over free within a keyframe.
+
+Each voxel stores two integer counts (keyframes that saw it occupied, and
+free) rather than one clamped log-odds value; the log-odds is computed and
+clamped when the grid is read. Counts subtract exactly, so the grid follows
+the keyframes through the same lifecycle as the cloud: a pose correction from
+local BA, a loop closure or a map merge takes the keyframe's rays out at the
+old pose and casts them again at the new one.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `DenseMapping.occupancy` | 0 | Build the occupancy grid (requires `DenseMapping.enabled: 1`) |
+| `DenseMapping.occVoxelSize` | 0.10 | Voxel edge, m |
+| `DenseMapping.occRayStride` | 2 | Free-space rays are cast for 1 in every N×N decimated pixels; surface hits use every pixel |
+| `DenseMapping.occProbHit` / `occProbMiss` | 0.70 / 0.40 | Sensor model, as probabilities |
+| `DenseMapping.occProbMin` / `occProbMax` | 0.12 / 0.97 | Clamping bounds |
+| `DenseMapping.occThreshold` | 0.50 | A voxel is occupied when its probability exceeds this |
+| `DenseMapping.occSavePath` | "" | If set, a PLY of the occupied voxel centres is written at shutdown |
+
+From C++: `GetDenseMapper()->QueryOccupancy(p)` returns `Unknown`, `Free` or
+`Occupied` for a point in the ORB-SLAM3 world frame, and `GetOccupancy()`
+returns the voxel centres of either state. The ROS 2 node publishes them as
+`orb_slam3/occupied_voxels` and `orb_slam3/free_voxels`
+(`Examples/ROS2/orbslam3_ros2_occupancy.patch`, applied with `git apply` in
+the node repository).
+
+Pixels with no valid depth, or beyond `maxDepth`, cast no ray at all, so they
+neither mark nor clear anything.
 
 ## Reproducing the thesis configurations
 

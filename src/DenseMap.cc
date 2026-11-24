@@ -22,6 +22,8 @@
 
 #include "DenseMap.h"
 
+#include "OccupancyGrid.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -131,7 +133,11 @@ DenseMap::DenseMap(const DenseConfig& cfg)
       rot_threshold_rad_(std::max(cfg.reintegrate_rot_deg, 0.0f) * 3.14159265358979f / 180.0f)
 {
     cfg_.voxel_size_m = 1.0f / inv_voxel_;
+    if (cfg_.occupancy)
+        occ_ = std::make_unique<OccupancyGrid>(cfg_);
 }
+
+DenseMap::~DenseMap() = default;
 
 void DenseMap::apply(const Entry& e, int sign)
 {
@@ -204,6 +210,8 @@ void DenseMap::apply(const Entry& e, int sign)
             }
         }
     }
+    if (occ_)
+        occ_->apply(f, e.Twc, sign);
     ++revision_;
 }
 
@@ -290,6 +298,8 @@ void DenseMap::clear()
     if (!voxels_.empty())
         ++revision_;
     voxels_.clear();
+    if (occ_)
+        occ_->clear();
     keyframes_.clear();
     num_active_ = 0;
 }

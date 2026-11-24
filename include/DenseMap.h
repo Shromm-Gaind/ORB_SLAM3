@@ -40,6 +40,7 @@
 #include <Eigen/Geometry>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -65,6 +66,22 @@ struct DenseConfig {
     // change at all".
     float reintegrate_trans_m = 0.02f;
     float reintegrate_rot_deg = 0.25f;
+
+    // ---- Occupancy grid (ray casting) ----
+    // Off by default: the dense cloud alone costs a few ms per keyframe,
+    // ray casting costs more.
+    bool occupancy = false;
+    float occ_voxel_size_m = 0.10f;
+    // Free-space rays are cast for one in every N x N cells of the
+    // (already decimated) depth image. Surface hits always use every cell.
+    int occ_ray_stride = 2;
+    // Sensor model, as probabilities. Same meaning as OctoMap's.
+    float occ_prob_hit = 0.70f;
+    float occ_prob_miss = 0.40f;
+    float occ_prob_min = 0.12f;  // clamping bounds
+    float occ_prob_max = 0.97f;
+    float occ_threshold = 0.50f; // a voxel is occupied when p > threshold
+    std::string occ_save_path;   // PLY of occupied voxels written at shutdown; empty = do not save
 
     // ---- Thread layer (used by DenseMapping, ignored by DenseMap) ----
     int depth_buffer_frames = 32;          // recent depth frames kept for keyframe matching
@@ -108,9 +125,12 @@ DepthFrame decimate_depth_u16(const std::uint16_t* data, int width, int height, 
 // T_world_camera
 using Pose = Eigen::Isometry3f;
 
+class OccupancyGrid;
+
 class DenseMap {
 public:
     explicit DenseMap(const DenseConfig& cfg);
+    ~DenseMap();
 
     // Store a keyframe's depth and, if active, integrate it at pose Twc.
     // Returns false (and changes nothing) if the id is already present
@@ -153,6 +173,11 @@ public:
 
     const DenseConfig& config() const noexcept { return cfg_; }
 
+    // The ray-cast occupancy grid, kept in step with the keyframes by the
+    // same insert / update_pose / set_active / remove calls as the cloud.
+    // nullptr when DenseConfig::occupancy is false.
+    const OccupancyGrid* occupancy() const noexcept { return occ_.get(); }
+
 private:
     struct Voxel {
         // Sum of point offsets from the voxel centre, and the point count.
@@ -175,6 +200,7 @@ private:
     std::unordered_map<std::uint64_t, Entry> keyframes_;
     std::size_t num_active_ = 0;
     std::uint64_t revision_ = 0;
+    std::unique_ptr<OccupancyGrid> occ_;
 };
 
 } // namespace dense_mapping

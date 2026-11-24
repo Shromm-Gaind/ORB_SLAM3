@@ -802,6 +802,7 @@ void System::Shutdown()
     if(mpDenseMapper)
     {
         mpDenseMapper->RequestFinish();
+        cout << mpDenseMapper->StatusLine() << endl;
         const std::string& densePath = mpDenseMapper->GetConfig().save_path;
         if(!densePath.empty())
         {
@@ -809,6 +810,14 @@ void System::Shutdown()
                 cout << "Dense map saved to " << densePath << endl;
             else
                 cerr << "Could not write dense map to " << densePath << endl;
+        }
+        const std::string& occPath = mpDenseMapper->GetConfig().occ_save_path;
+        if(mpDenseMapper->HasOccupancy() && !occPath.empty())
+        {
+            if(mpDenseMapper->SaveOccupancyPLY(occPath))
+                cout << "Occupied voxels saved to " << occPath << endl;
+            else
+                cerr << "Could not write occupied voxels to " << occPath << endl;
         }
     }
     /*if(mpViewer)

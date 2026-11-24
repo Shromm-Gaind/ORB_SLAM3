@@ -50,6 +50,7 @@
 #include <vector>
 
 #include "DenseMap.h"
+#include "OccupancyGrid.h"
 
 namespace ORB_SLAM3 {
 
@@ -61,11 +62,13 @@ public:
         std::size_t keyframes = 0;        // keyframes holding depth
         std::size_t active_keyframes = 0; // of those, in the current map
         std::size_t voxels = 0;
+        std::size_t occupancy_blocks = 0; // 8x8x8 blocks in the occupancy grid (0 when it is off)
         std::uint64_t integrated = 0;     // keyframes integrated so far
         std::uint64_t reintegrated = 0;   // pose-change re-integrations so far
         std::uint64_t removed = 0;        // culled keyframes removed
         std::uint64_t no_depth = 0;       // keyframes given up on: no depth image matched
         std::uint64_t depth_frames = 0;   // depth images received
+        std::size_t atlas_keyframes = 0;  // keyframes seen in the Atlas at the last poll
     };
 
     // Read the DenseMapping.* keys and the left camera intrinsics from an
@@ -93,7 +96,25 @@ public:
     std::uint64_t GetRevision();
 
     Stats GetStats();
+    // One-line summary of the counters, with the likely cause when the map is empty.
+    std::string StatusLine();
     bool SavePLY(const std::string& path);
+
+    // ---- Occupancy grid (only when DenseMapping.occupancy is 1) ----
+    bool HasOccupancy() const { return mCfg.occupancy; }
+
+    // Centres of the voxels in the given state (Free or Occupied) of the
+    // current map, as x,y,z triples in the ORB-SLAM3 world frame. Returns
+    // the number of voxels; 0 when the grid is off.
+    std::size_t GetOccupancy(dense_mapping::Occupancy which, std::vector<float>& xyz,
+                             std::uint64_t* revision = nullptr);
+
+    // State of the voxel containing a point given in the ORB-SLAM3 world
+    // frame. Unknown when the grid is off or the voxel was never observed.
+    dense_mapping::Occupancy QueryOccupancy(const Eigen::Vector3f& pWorld);
+
+    float GetOccupancyVoxelSize() const { return mCfg.occ_voxel_size_m; }
+    bool SaveOccupancyPLY(const std::string& path);
     const dense_mapping::DenseConfig& GetConfig() const { return mCfg; }
 
     // Stop the thread and wait for it. Called by System::Shutdown.

@@ -25,6 +25,7 @@
 #include <chrono>
 #include <cmath>
 #include <iostream>
+#include <sstream>
 #include <unordered_map>
 
 #include "Atlas.h"
@@ -92,6 +93,27 @@ bool DenseMapping::LoadConfig(const std::string& strSettingsFile, dense_mapping:
     readOptional(fs, "DenseMapping.pollPeriodMs", cfg.poll_period_ms);
     readOptional(fs, "DenseMapping.maxReintegrationsPerCycle", cfg.max_reintegrations_per_cycle);
     {
+        int occupancy = 0;
+        readOptional(fs, "DenseMapping.occupancy", occupancy);
+        cfg.occupancy = occupancy != 0;
+        readOptional(fs, "DenseMapping.occVoxelSize", cfg.occ_voxel_size_m);
+        readOptional(fs, "DenseMapping.occRayStride", cfg.occ_ray_stride);
+        readOptional(fs, "DenseMapping.occProbHit", cfg.occ_prob_hit);
+        readOptional(fs, "DenseMapping.occProbMiss", cfg.occ_prob_miss);
+        readOptional(fs, "DenseMapping.occProbMin", cfg.occ_prob_min);
+        readOptional(fs, "DenseMapping.occProbMax", cfg.occ_prob_max);
+        readOptional(fs, "DenseMapping.occThreshold", cfg.occ_threshold);
+        cfg.occ_ray_stride = std::max(1, cfg.occ_ray_stride);
+        cv::FileNode node = fs["DenseMapping.occSavePath"];
+        if (!node.empty() && node.isString())
+            cfg.occ_save_path = node.string();
+        if (cfg.occupancy && cfg.occ_voxel_size_m <= 0.0f)
+        {
+            std::cerr << "[Dense] DenseMapping.occVoxelSize must be > 0. Occupancy grid is OFF." << std::endl;
+            cfg.occupancy = false;
+        }
+    }
+    {
         cv::FileNode node = fs["DenseMapping.savePath"];
         if (!node.empty() && node.isString())
             cfg.save_path = node.string();
@@ -123,7 +145,9 @@ DenseMapping::DenseMapping(Atlas* pAtlas, const dense_mapping::DenseConfig& cfg,
 {
     if (Verbose::on)
         std::cout << "[Dense] ON (decimation " << mCfg.decimation << ", depth " << mCfg.min_depth_m << "-"
-                  << mCfg.max_depth_m << " m, voxel " << mCfg.voxel_size_m << " m)" << std::endl;
+                  << mCfg.max_depth_m << " m, voxel " << mCfg.voxel_size_m << " m, occupancy "
+                  << (mCfg.occupancy ? "ON" : "OFF") << (mCfg.occupancy ? " voxel " : "")
+                  << (mCfg.occupancy ? std::to_string(mCfg.occ_voxel_size_m) : std::string()) << ")" << std::endl;
     mThread = std::thread(&DenseMapping::Run, this);
 }
 
@@ -172,26 +196,28 @@ void DenseMapping::PushDepth(const cv::Mat& depth, double timestamp)
 void DenseMapping::Run()
 {
     auto lastReport = std::chrono::steady_clock::now();
-    std::uint64_t lastReportedRevision = 0;
+    std::string lastLine;
 
     while (!mbFinishRequested)
     {
         Step();
 
-        if (Verbose::on)
+        // Every few seconds, whenever anything changed. Printed regardless of
+        // System.Verbose when keyframes exist but nothing has been integrated,
+        // because that is the case that otherwise fails silently.
+        const auto now = std::chrono::steady_clock::now();
+        if (now - lastReport > std::chrono::seconds(5))
         {
-            const auto now = std::chrono::steady_clock::now();
-            if (now - lastReport > std::chrono::seconds(5))
+            lastReport = now;
+            const Stats st = GetStats();
+            const bool stuck = st.atlas_keyframes > 5 && st.integrated == 0;
+            if (Verbose::on || stuck)
             {
-                lastReport = now;
-                const std::uint64_t rev = GetRevision();
-                if (rev != lastReportedRevision)
+                const std::string line = StatusLine();
+                if (line != lastLine)
                 {
-                    lastReportedRevision = rev;
-                    const Stats s = GetStats();
-                    std::cout << "[Dense] kf " << s.active_keyframes << "/" << s.keyframes << " voxels " << s.voxels
-                              << " integrated " << s.integrated << " reintegrated " << s.reintegrated << " removed "
-                              << s.removed << " no_depth " << s.no_depth << std::endl;
+                    lastLine = line;
+                    (stuck ? std::cerr : std::cout) << line << std::endl;
                 }
             }
         }
@@ -232,6 +258,7 @@ void DenseMapping::Step()
     }
 
     std::lock_guard<std::mutex> lockMap(mMutexMap);
+    mStats.atlas_keyframes = seen.size();
 
     // ---- 2. Drop keyframes that no longer exist (culled, or map reset) ----
     for (std::uint64_t id: mMap.keyframe_ids())
@@ -347,10 +374,59 @@ DenseMapping::Stats DenseMapping::GetStats()
         s.keyframes = mMap.num_keyframes();
         s.active_keyframes = mMap.num_active_keyframes();
         s.voxels = mMap.num_voxels();
+        s.occupancy_blocks = mMap.occupancy() ? mMap.occupancy()->num_blocks() : 0;
     }
     std::lock_guard<std::mutex> lock(mMutexDepth);
     s.depth_frames = mnDepthFrames;
     return s;
+}
+
+std::string DenseMapping::StatusLine()
+{
+    const Stats s = GetStats();
+    std::ostringstream os;
+    os << "[Dense] depth images " << s.depth_frames << ", atlas keyframes " << s.atlas_keyframes << ", integrated "
+       << s.integrated << " (in map " << s.active_keyframes << "/" << s.keyframes << "), reintegrated "
+       << s.reintegrated << ", removed " << s.removed << ", no_depth " << s.no_depth << ", voxels " << s.voxels;
+    if (mCfg.occupancy)
+        os << ", occupancy blocks " << s.occupancy_blocks;
+    if (s.atlas_keyframes > 0 && s.integrated == 0)
+    {
+        if (s.depth_frames == 0)
+            os << "\n[Dense] WARNING: no depth image has been received. PushDepth() was never called: "
+               << "check that the node's depth topic (camera/depth) is remapped to the real depth topic.";
+        else
+            os << "\n[Dense] WARNING: depth images arrive but none matches a keyframe. Check that the depth "
+               << "stamp equals the left image stamp (DenseMapping.syncTolerance) and that depths fall inside "
+               << "[minDepth, maxDepth].";
+    }
+    return os.str();
+}
+
+std::size_t DenseMapping::GetOccupancy(dense_mapping::Occupancy which, std::vector<float>& xyz,
+                                       std::uint64_t* revision)
+{
+    std::lock_guard<std::mutex> lock(mMutexMap);
+    if (revision)
+        *revision = mMap.revision();
+    if (!mMap.occupancy())
+    {
+        xyz.clear();
+        return 0;
+    }
+    return mMap.occupancy()->extract(which, xyz);
+}
+
+dense_mapping::Occupancy DenseMapping::QueryOccupancy(const Eigen::Vector3f& pWorld)
+{
+    std::lock_guard<std::mutex> lock(mMutexMap);
+    return mMap.occupancy() ? mMap.occupancy()->query(pWorld) : dense_mapping::Occupancy::Unknown;
+}
+
+bool DenseMapping::SaveOccupancyPLY(const std::string& path)
+{
+    std::lock_guard<std::mutex> lock(mMutexMap);
+    return mMap.occupancy() && mMap.occupancy()->save_ply(path);
 }
 
 bool DenseMapping::SavePLY(const std::string& path)

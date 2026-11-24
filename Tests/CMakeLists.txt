@@ -183,10 +183,19 @@ find_package(Eigen3 QUIET)
 if(Eigen3_FOUND)
     add_executable(test_DenseMap
         test_DenseMap.cc
-        ${HYBRID_MODULE_DIR}/src/DenseMap.cc)
+        ${HYBRID_MODULE_DIR}/src/DenseMap.cc
+        ${HYBRID_MODULE_DIR}/src/OccupancyGrid.cc)
     target_include_directories(test_DenseMap PRIVATE ${HYBRID_MODULE_DIR}/include)
     target_link_libraries(test_DenseMap PRIVATE ${HYBRID_GTEST_LIBS} Eigen3::Eigen)
     add_test(NAME DenseMap COMMAND test_DenseMap)
+
+    add_executable(test_OccupancyGrid
+        test_OccupancyGrid.cc
+        ${HYBRID_MODULE_DIR}/src/DenseMap.cc
+        ${HYBRID_MODULE_DIR}/src/OccupancyGrid.cc)
+    target_include_directories(test_OccupancyGrid PRIVATE ${HYBRID_MODULE_DIR}/include)
+    target_link_libraries(test_OccupancyGrid PRIVATE ${HYBRID_GTEST_LIBS} Eigen3::Eigen)
+    add_test(NAME OccupancyGrid COMMAND test_OccupancyGrid)
 else()
     message(STATUS "Eigen3 not found; skipping test_DenseMap")
 endif()
