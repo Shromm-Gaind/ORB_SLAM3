@@ -168,10 +168,6 @@ void DenseMap::apply_scan(const DepthFrame& f, const Pose& Tws, int sign)
     for (int c = 0; c < f.width; ++c)
         xn[static_cast<std::size_t>(c)] = (static_cast<float>(f.offset + c * f.stride) - f.K.cx) / f.K.fx;
 
-    // No reserve() here: asking for "current size + a little" makes the
-    // table rehash to exactly that size on every scan, which costs time
-    // proportional to the whole map. Left alone it grows geometrically.
-
     for (int r = 0; r < f.height; ++r)
     {
         const float yn = (static_cast<float>(f.offset + r * f.stride) - f.K.cy) / f.K.fy;
@@ -218,13 +214,13 @@ void DenseMap::apply_scan(const DepthFrame& f, const Pose& Tws, int sign)
             }
             else
             {
-                auto it = voxels_.find(key);
-                if (it == voxels_.end())
+                Voxel* found = voxels_.find(key);
+                if (!found)
                     continue;
-                Voxel& vx = it->second;
+                Voxel& vx = *found;
                 if (vx.n <= 1)
                 {
-                    voxels_.erase(it);
+                    voxels_.erase(key);
                     continue;
                 }
                 vx.sx -= w * ox;
@@ -382,18 +378,16 @@ std::size_t DenseMap::extract_points(std::vector<float>& xyz, std::uint32_t keep
     const std::uint32_t min_n = static_cast<std::uint32_t>(std::max(1, cfg_.min_voxel_points));
     const float voxel = cfg_.voxel_size_m;
     const float half = 0.5f * voxel;
-    for (const auto& kv: voxels_)
-    {
-        // Chosen by the voxel's key alone, so the same voxels every call.
-        if (k > 1 && ((kv.first * 0x9E3779B97F4A7C15ull) >> 32) % k != 0)
-            continue;
-        const Voxel& vx = kv.second;
-        if (vx.n < min_n)
-            continue;
+    // Chosen by the voxel's key alone, so the same voxels every call.
+    // (32-bit hash * k) >> 32 is uniform in [0, k) without a division.
+    const auto keep = [k](std::uint64_t key) {
+        return k == 1 || ((((key * 0x9E3779B97F4A7C15ull) >> 32) * k) >> 32) == 0;
+    };
+    voxels_.for_each(keep, [&](std::uint64_t key, const Voxel& vx) {
+        if (vx.n < min_n || !(vx.sw > 0.0))
+            return;
         int ix, iy, iz;
-        unpack_key(kv.first, ix, iy, iz);
-        if (!(vx.sw > 0.0))
-            continue;
+        unpack_key(key, ix, iy, iz);
         const double inv_w = 1.0 / vx.sw;
         // Clamp: add/remove rounding can leave the mean offset a hair
         // outside the voxel.
@@ -403,7 +397,7 @@ std::size_t DenseMap::extract_points(std::vector<float>& xyz, std::uint32_t keep
         xyz.push_back((static_cast<float>(ix) + 0.5f) * voxel + ox);
         xyz.push_back((static_cast<float>(iy) + 0.5f) * voxel + oy);
         xyz.push_back((static_cast<float>(iz) + 0.5f) * voxel + oz);
-    }
+    });
     return xyz.size() / 3;
 }
 

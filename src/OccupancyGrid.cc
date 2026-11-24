@@ -309,7 +309,8 @@ std::size_t OccupancyGrid::extract(Occupancy which, std::vector<float>& xyz, std
         {
             if (classify(b.cells[static_cast<std::size_t>(i)]) != which)
                 continue;
-            if (k > 1 && (((seed + static_cast<std::uint64_t>(i)) * 0xBF58476D1CE4E5B9ull) >> 32) % k != 0)
+            // (32-bit hash * k) >> 32 is uniform in [0, k) without a division.
+            if (k > 1 && (((((seed + static_cast<std::uint64_t>(i)) * 0xBF58476D1CE4E5B9ull) >> 32) * k) >> 32) != 0)
                 continue;
             const int lx = i >> (2 * kBlockBits);
             const int ly = (i >> kBlockBits) & (kBlockSide - 1);

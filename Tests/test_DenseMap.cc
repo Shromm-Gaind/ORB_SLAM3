@@ -13,6 +13,7 @@
 #include <limits>
 #include <random>
 #include <sstream>
+#include <unordered_map>
 #include <vector>
 
 #include "DenseMap.h"
@@ -611,4 +612,50 @@ TEST(DenseMap, SavePlyWritesHeaderAndPayload)
     std::remove(path.c_str());
 
     EXPECT_FALSE(m.save_ply("/nonexistent_dir_for_dense_map_test/x.ply"));
+}
+
+// The flat voxel table must behave exactly like a std::unordered_map under
+// random insert / update / erase, including across growth and with the
+// probe runs that erase has to repair.
+TEST(VoxelTable, MatchesUnorderedMapUnderRandomChurn)
+{
+    dense_mapping::VoxelTable table;
+    std::unordered_map<std::uint64_t, std::uint32_t> ref;
+    std::mt19937_64 rng(1234);
+    // A small key range forces collisions, repeats and erases of present keys.
+    std::uniform_int_distribution<std::uint64_t> keyDist(0, 20000);
+    for (int step = 0; step < 400000; ++step)
+    {
+        // Spread keys the way packed voxel indices are: mostly high bits equal.
+        const std::uint64_t key = (keyDist(rng) * 2097152ull) ^ (keyDist(rng) & 7);
+        if (rng() % 3 == 0)
+        {
+            table.erase(key);
+            ref.erase(key);
+        }
+        else
+        {
+            ++table[key].n;
+            ++ref[key];
+        }
+        ASSERT_EQ(table.size(), ref.size());
+    }
+    for (const auto& kv: ref)
+    {
+        dense_mapping::Voxel* v = table.find(kv.first);
+        ASSERT_NE(v, nullptr);
+        EXPECT_EQ(v->n, kv.second);
+    }
+    std::size_t visited = 0;
+    table.for_each([](std::uint64_t) { return true; }, [&](std::uint64_t key, const dense_mapping::Voxel& v) {
+        ++visited;
+        auto it = ref.find(key);
+        ASSERT_NE(it, ref.end());
+        EXPECT_EQ(v.n, it->second);
+    });
+    EXPECT_EQ(visited, ref.size());
+    EXPECT_EQ(table.find(~0ull - 1), nullptr);
+    table.clear();
+    EXPECT_TRUE(table.empty());
+    EXPECT_EQ(table.find(5), nullptr);
 }

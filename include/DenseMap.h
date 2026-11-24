@@ -45,6 +45,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "VoxelTable.h"
+
 namespace dense_mapping {
 
 struct DenseConfig {
@@ -229,14 +231,6 @@ public:
     const OccupancyGrid* occupancy() const noexcept { return occ_.get(); }
 
 private:
-    struct Voxel {
-        // Weighted sum of point offsets from the voxel centre, the sum of
-        // the weights, and the point count. Doubles: weights span several
-        // orders of magnitude between near and far points, and points are
-        // subtracted again when a keyframe is re-integrated.
-        double sx = 0.0, sy = 0.0, sz = 0.0, sw = 0.0;
-        std::uint32_t n = 0;
-    };
     struct Entry {
         std::vector<DepthFrame> scans; // at most one per sensor index
         Pose Twc = Pose::Identity();
@@ -250,7 +244,7 @@ private:
     DenseConfig cfg_;
     float inv_voxel_;
     float rot_threshold_rad_;
-    std::unordered_map<std::uint64_t, Voxel> voxels_;
+    VoxelTable voxels_;
     std::unordered_map<std::uint64_t, Entry> keyframes_;
     std::size_t num_active_ = 0;
     std::size_t num_scans_ = 0;
