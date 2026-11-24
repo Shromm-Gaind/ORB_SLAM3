@@ -114,7 +114,9 @@ public:
     DenseMapping(Atlas* pAtlas, const dense_mapping::DenseConfig& cfg, const std::vector<Sensor>& sensors);
     ~DenseMapping();
 
-    int GetNumSensors() const { return static_cast<int>(mvSensors.size()); }
+    // Defined in the library, not inline: callers built with other compiler
+    // flags must not compute anything from this class's containers.
+    int GetNumSensors() const;
 
     // Hand over a depth image from the given sensor (0 = the SLAM camera),
     // registered to that sensor's left rectified image. For sensor 0 the

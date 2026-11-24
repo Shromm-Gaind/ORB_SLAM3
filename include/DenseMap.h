@@ -102,7 +102,14 @@ struct Intrinsics {
 };
 
 // A rigid transform. As a keyframe pose it is T_world_camera.
-using Pose = Eigen::Isometry3f;
+//
+// DontAlign is deliberate. A plain Eigen::Isometry3f is aligned to 16 bytes
+// or to 32 depending on whether the translation unit is compiled with AVX
+// (-march=native), which changes the size and layout of every struct that
+// holds one. libORB_SLAM3 is built with -march=native and the ROS 2 node
+// that includes these headers is not, so an aligned member here gives the
+// two sides different ideas of the same object.
+using Pose = Eigen::Transform<float, 3, Eigen::Isometry, Eigen::DontAlign>;
 
 // A decimated depth image, stored as millimetres (0 = invalid). 16 bits
 // per pixel keeps a 960x600 frame at decimation 4 to 72 kB, so thousands

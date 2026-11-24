@@ -48,7 +48,9 @@ namespace dense_mapping {
 
 class PoseBuffer {
 public:
-    using Pose = Eigen::Isometry3f; // T_world_camera
+    // T_world_camera. Unaligned so that the layout does not depend on the
+    // compiler's vector flags (see the note on dense_mapping::Pose).
+    using Pose = Eigen::Transform<float, 3, Eigen::Isometry, Eigen::DontAlign>;
 
     // max_gap_s: two neighbouring samples further apart than this are not
     // interpolated across (tracking was lost in between).

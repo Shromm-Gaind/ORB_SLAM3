@@ -267,6 +267,9 @@ DenseMapping::DenseMapping(Atlas* pAtlas, const dense_mapping::DenseConfig& cfg,
 DenseMapping::~DenseMapping()
 { RequestFinish(); }
 
+int DenseMapping::GetNumSensors() const
+{ return static_cast<int>(mvSensors.size()); }
+
 void DenseMapping::RequestFinish()
 {
     mbFinishRequested = true;
