@@ -84,6 +84,12 @@ struct DenseConfig {
     std::string occ_save_path;   // PLY of occupied voxels written at shutdown; empty = do not save
 
     // ---- Thread layer (used by DenseMapping, ignored by DenseMap) ----
+    // Weight each point by the inverse variance of stereo depth at its
+    // range (needs the sensor's baseline; without one all weights are 1).
+    bool range_weighting = true;
+    // When a sensor's image was not taken at the keyframe's instant, move
+    // it by the camera's tracked motion over the interval.
+    bool motion_compensation = true;
     int depth_buffer_frames = 32;          // recent depth frames kept for keyframe matching
     double depth_sync_tolerance_s = 0.005; // max |t_depth - t_keyframe|
     int poll_period_ms = 50;               // how often the Atlas is polled
@@ -94,6 +100,9 @@ struct DenseConfig {
 struct Intrinsics {
     float fx = 0.0f, fy = 0.0f, cx = 0.0f, cy = 0.0f;
 };
+
+// A rigid transform. As a keyframe pose it is T_world_camera.
+using Pose = Eigen::Isometry3f;
 
 // A decimated depth image, stored as millimetres (0 = invalid). 16 bits
 // per pixel keeps a 960x600 frame at decimation 4 to 72 kB, so thousands
@@ -109,6 +118,20 @@ struct DepthFrame {
     std::vector<std::uint16_t> depth_mm;
     std::size_t valid = 0; // number of non-zero entries
 
+    // ---- Which sensor took it, and how that sensor sits on the keyframe ----
+    // A keyframe can hold one frame per sensor index.
+    int sensor = 0;
+    // Pose of this sensor's optical frame, at the moment the image was
+    // taken, expressed in the keyframe's camera frame. Identity for the
+    // SLAM camera's own depth. For a second camera it is the mounting
+    // transform, composed with the camera's motion between the keyframe
+    // and this image when the two were not taken at the same instant.
+    Pose T_cam_sensor = Pose::Identity();
+    // Focal length x stereo baseline, in pixel-metres. Stereo depth error
+    // grows as z^2 / fb, so a point is weighted by (fb / z^2)^2 in the
+    // voxel centroid. 0 gives every point weight 1.
+    float fb = 0.0f;
+
     bool empty() const noexcept { return valid == 0; }
 };
 
@@ -122,8 +145,12 @@ DepthFrame decimate_depth_f32(const float* data, int width, int height, std::siz
 DepthFrame decimate_depth_u16(const std::uint16_t* data, int width, int height, std::size_t row_step_bytes,
                               const Intrinsics& K, const DenseConfig& cfg);
 
-// T_world_camera
-using Pose = Eigen::Isometry3f;
+// As above, with the decimation and depth range given directly (used when
+// each sensor has its own range).
+DepthFrame decimate_depth_f32(const float* data, int width, int height, std::size_t row_step_bytes,
+                              const Intrinsics& K, int decimation, float min_depth_m, float max_depth_m);
+DepthFrame decimate_depth_u16(const std::uint16_t* data, int width, int height, std::size_t row_step_bytes,
+                              const Intrinsics& K, int decimation, float min_depth_m, float max_depth_m);
 
 class OccupancyGrid;
 
@@ -136,6 +163,18 @@ public:
     // Returns false (and changes nothing) if the id is already present
     // or the frame holds no valid depth.
     bool insert_keyframe(std::uint64_t id, const Pose& Twc, DepthFrame frame, bool active = true);
+
+    // Attach another sensor's depth to an existing keyframe and, if the
+    // keyframe is active, integrate it. Returns false (and changes
+    // nothing) if the keyframe is unknown, the frame holds no valid depth,
+    // or the keyframe already has a frame with the same sensor index.
+    bool add_scan(std::uint64_t id, DepthFrame frame);
+
+    // Whether the keyframe holds a frame from the given sensor.
+    bool has_scan(std::uint64_t id, int sensor) const;
+
+    // Total number of depth frames held, over all keyframes.
+    std::size_t num_scans() const noexcept { return num_scans_; }
 
     // Record a keyframe's latest pose. If it moved beyond the configured
     // thresholds, an active keyframe is taken out of the grid and put
@@ -180,18 +219,22 @@ public:
 
 private:
     struct Voxel {
-        // Sum of point offsets from the voxel centre, and the point count.
-        float sx = 0.0f, sy = 0.0f, sz = 0.0f;
+        // Weighted sum of point offsets from the voxel centre, the sum of
+        // the weights, and the point count. Doubles: weights span several
+        // orders of magnitude between near and far points, and points are
+        // subtracted again when a keyframe is re-integrated.
+        double sx = 0.0, sy = 0.0, sz = 0.0, sw = 0.0;
         std::uint32_t n = 0;
     };
     struct Entry {
-        DepthFrame frame;
+        std::vector<DepthFrame> scans; // at most one per sensor index
         Pose Twc = Pose::Identity();
         bool active = false;
     };
 
     // sign = +1 adds the keyframe's points to the grid, -1 removes them.
     void apply(const Entry& e, int sign);
+    void apply_scan(const DepthFrame& f, const Pose& Twc, int sign);
 
     DenseConfig cfg_;
     float inv_voxel_;
@@ -199,6 +242,7 @@ private:
     std::unordered_map<std::uint64_t, Voxel> voxels_;
     std::unordered_map<std::uint64_t, Entry> keyframes_;
     std::size_t num_active_ = 0;
+    std::size_t num_scans_ = 0;
     std::uint64_t revision_ = 0;
     std::unique_ptr<OccupancyGrid> occ_;
 };

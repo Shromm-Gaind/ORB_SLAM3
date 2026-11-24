@@ -476,9 +476,9 @@ System::System(const string &strVocFile, const string &strSettingsFile, const eS
     if(mSensor==STEREO || mSensor==IMU_STEREO || mSensor==RGBD || mSensor==IMU_RGBD)
     {
         dense_mapping::DenseConfig denseCfg;
-        dense_mapping::Intrinsics denseK;
-        if(DenseMapping::LoadConfig(strSettingsFile, denseCfg, denseK))
-            mpDenseMapper = new DenseMapping(mpAtlas, denseCfg, denseK);
+        std::vector<DenseMapping::Sensor> denseSensors;
+        if(DenseMapping::LoadConfig(strSettingsFile, denseCfg, denseSensors))
+            mpDenseMapper = new DenseMapping(mpAtlas, denseCfg, denseSensors);
     }
 
     //Set pointers between threads
@@ -585,6 +585,11 @@ Sophus::SE3f System::TrackStereo(const cv::Mat &imLeft, const cv::Mat &imRight, 
 
     // std::cout << "start GrabImageStereo" << std::endl;
     Sophus::SE3f Tcw = mpTracker->GrabImageStereo(imLeftToFeed,imRightToFeed,timestamp,filename);
+
+    // Frame poses let the dense mapper place a second depth camera's image
+    // that was not taken at a keyframe's exact instant. No-op with one sensor.
+    if(mpDenseMapper && mpTracker->mState==Tracking::OK)
+        mpDenseMapper->PushFramePose(timestamp, Tcw);
 
     // std::cout << "out grabber" << std::endl;
 

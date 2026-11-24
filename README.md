@@ -76,7 +76,9 @@ src/LoopClosing.cc                  upstream fix, Sim3 threshold, diagnostics
 include/DenseMap.h, src/DenseMap.cc           keyframe-anchored voxel map (Eigen only)
 include/OccupancyGrid.h, src/OccupancyGrid.cc ray-cast occupancy grid (Eigen only)
 include/DenseMapping.h, src/DenseMapping.cc   dense mapping thread (Atlas polling, depth pairing)
+include/PoseBuffer.h                          tracked-pose history for motion compensation
 Examples/ROS2/orbslam3_ros2_occupancy.patch   occupancy topics for the stereo ROS 2 node
+Examples/ROS2/orbslam3_ros2_fusion.patch      second depth camera for the stereo ROS 2 node
 Vocabulary/train_vocab.cc           offline DBoW2 vocabulary training
 Tests/                              unit tests (GoogleTest) and Python parity dump
 Examples/ROS2/...                   stereo ROS 2 node
@@ -268,6 +270,45 @@ the node repository).
 
 Pixels with no valid depth, or beyond `maxDepth`, cast no ray at all, so they
 neither mark nor clear anything.
+
+### Fusing several depth cameras
+
+More than one depth camera can feed the same cloud and occupancy grid. Sensor 1
+is always the camera SLAM tracks; each further sensor is a depth camera rigidly
+mounted to it. Keyframes still come from sensor 1 only: a further sensor's
+image is attached to the keyframe nearest to it in time.
+
+- **Placement.** `sensorN.T_c1_s` is the pose of sensor N's left rectified
+  optical frame in sensor 1's. If sensor N's image was not taken at the
+  keyframe's instant, the camera's tracked motion over that interval is
+  composed in (`motionCompensation`), interpolating between the two tracked
+  frames around the image's timestamp. The result is stored with the keyframe,
+  so later pose corrections move both sensors' depth together.
+- **Range.** Each sensor has its own `minDepth` / `maxDepth`.
+- **Weighting.** Stereo depth error grows as z² / (f·b). With
+  `rangeWeighting` each point is weighted by (f·b / z²)² in its voxel's
+  centroid, so the closer observation and the longer baseline dominate where
+  both see a surface. The occupancy grid is not weighted: every depth image
+  casts one vote per voxel, whichever sensor took it.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `DenseMapping.numSensors` | 1 | Number of depth sensors (up to 4). 1 = single camera. |
+| `DenseMapping.rangeWeighting` | 1 | Inverse-variance weighting of cloud points; needs a baseline, otherwise all weights are 1 |
+| `DenseMapping.motionCompensation` | 1 | Correct for the time offset between a further sensor's image and the keyframe |
+| `DenseMapping.sensor1.minDepth` / `maxDepth` | global values | Depth range of the SLAM camera |
+| `DenseMapping.sensor1.baseline` | from `Stereo.T_c1_c2` | Baseline of the SLAM camera, m |
+| `DenseMapping.sensorN.T_c1_s` | required | 4×4 pose of sensor N's left optical frame in sensor 1's |
+| `DenseMapping.sensorN.fx` / `fy` / `cx` / `cy` | sensor 1's | Intrinsics of sensor N's rectified left image |
+| `DenseMapping.sensorN.minDepth` / `maxDepth` | global values | Depth range of sensor N |
+| `DenseMapping.sensorN.baseline` | 0 | Baseline of sensor N, m; 0 = unit weights for its points |
+| `DenseMapping.sensorN.syncTolerance` | 0.035 | Largest time difference to the keyframe, s |
+
+Depth for sensor N is passed with `PushDepth(depth, t, N-1)`; the ROS 2 node
+subscribes to `camera/depthN` for it
+(`Examples/ROS2/orbslam3_ros2_fusion.patch`). With more than one sensor the
+`[Dense]` status shows per-sensor counts and how many images were placed with
+and without motion compensation.
 
 ## Reproducing the thesis configurations
 

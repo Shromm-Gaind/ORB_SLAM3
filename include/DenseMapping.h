@@ -32,6 +32,14 @@
 //   keyframe culled           -> remove
 //   keyframe in another map   -> keep its depth, take it out of the grid
 //
+// Several depth sensors can feed one map. Sensor 1 is the camera SLAM
+// tracks. Each further sensor has a fixed mounting transform to it, its
+// own intrinsics, depth range and baseline, and is paired with a keyframe
+// by nearest timestamp. If its image was not taken at the keyframe's
+// instant, the camera's tracked motion over that interval (PushFramePose)
+// is composed into the transform, so the image is placed where the sensor
+// actually was.
+//
 // It is only constructed when DenseMapping.enabled is 1 in the settings
 // file; otherwise System::GetDenseMapper() returns nullptr and the rest of
 // the system behaves exactly as it did before this module existed.
@@ -39,18 +47,21 @@
 #ifndef DENSEMAPPING_H
 #define DENSEMAPPING_H
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <deque>
 #include <mutex>
 #include <opencv2/core/core.hpp>
+#include <sophus/se3.hpp>
 #include <string>
 #include <thread>
-#include <unordered_set>
+#include <unordered_map>
 #include <vector>
 
 #include "DenseMap.h"
 #include "OccupancyGrid.h"
+#include "PoseBuffer.h"
 
 namespace ORB_SLAM3 {
 
@@ -58,35 +69,65 @@ class Atlas;
 
 class DenseMapping {
 public:
+    static constexpr int kMaxSensors = 4;
+
+    // One depth sensor. Index 0 is the camera SLAM tracks.
+    struct Sensor {
+        dense_mapping::Intrinsics K;
+        // Pose of this sensor's (left, rectified) optical frame in the SLAM
+        // camera's optical frame. Identity for sensor index 0.
+        dense_mapping::Pose T_c1_s = dense_mapping::Pose::Identity();
+        float min_depth_m = 0.2f;
+        float max_depth_m = 8.0f;
+        float baseline_m = 0.0f;     // stereo baseline; 0 = unknown (no range weighting)
+        double sync_tolerance_s = 0.005; // max |t_depth - t_keyframe|
+    };
+
     struct Stats {
         std::size_t keyframes = 0;        // keyframes holding depth
         std::size_t active_keyframes = 0; // of those, in the current map
         std::size_t voxels = 0;
         std::size_t occupancy_blocks = 0; // 8x8x8 blocks in the occupancy grid (0 when it is off)
-        std::uint64_t integrated = 0;     // keyframes integrated so far
+        std::uint64_t integrated = 0;     // depth frames integrated so far, all sensors
         std::uint64_t reintegrated = 0;   // pose-change re-integrations so far
         std::uint64_t removed = 0;        // culled keyframes removed
-        std::uint64_t no_depth = 0;       // keyframes given up on: no depth image matched
-        std::uint64_t depth_frames = 0;   // depth images received
+        std::uint64_t no_depth = 0;       // keyframe/sensor pairs given up on: no depth image matched
+        std::uint64_t depth_frames = 0;   // depth images received, all sensors
         std::size_t atlas_keyframes = 0;  // keyframes seen in the Atlas at the last poll
+        // Per sensor.
+        std::array<std::uint64_t, kMaxSensors> sensor_depth_frames{};
+        std::array<std::uint64_t, kMaxSensors> sensor_integrated{};
+        std::array<std::uint64_t, kMaxSensors> sensor_no_depth{};
+        // Frames whose time differed from the keyframe's and that were
+        // placed using tracked motion / without it (motion unavailable).
+        std::uint64_t motion_compensated = 0;
+        std::uint64_t motion_uncompensated = 0;
     };
 
-    // Read the DenseMapping.* keys and the left camera intrinsics from an
+    // Read the DenseMapping.* keys and the camera intrinsics from an
     // ORB-SLAM3 settings file. Returns false if dense mapping is disabled
     // or the file lacks what it needs (the reason is printed in that case).
     static bool LoadConfig(const std::string& strSettingsFile, dense_mapping::DenseConfig& cfg,
-                           dense_mapping::Intrinsics& K);
+                           std::vector<Sensor>& sensors);
 
     // Starts the mapping thread.
-    DenseMapping(Atlas* pAtlas, const dense_mapping::DenseConfig& cfg, const dense_mapping::Intrinsics& K);
+    DenseMapping(Atlas* pAtlas, const dense_mapping::DenseConfig& cfg, const std::vector<Sensor>& sensors);
     ~DenseMapping();
 
-    // Hand over the depth image registered to the left rectified image
-    // that was (or is about to be) passed to System::TrackStereo with the
-    // same timestamp. CV_32FC1 is metres (NaN = invalid); CV_16UC1 is
-    // millimetres (0 = invalid). Cheap: decimates and returns. Safe to
-    // call from any thread.
-    void PushDepth(const cv::Mat& depth, double timestamp);
+    int GetNumSensors() const { return static_cast<int>(mvSensors.size()); }
+
+    // Hand over a depth image from the given sensor (0 = the SLAM camera),
+    // registered to that sensor's left rectified image. For sensor 0 the
+    // timestamp must be the one given to System::TrackStereo for the same
+    // frame. CV_32FC1 is metres (NaN = invalid); CV_16UC1 is millimetres
+    // (0 = invalid). Cheap: decimates and returns. Safe to call from any
+    // thread.
+    void PushDepth(const cv::Mat& depth, double timestamp, int sensor = 0);
+
+    // Pose of a successfully tracked frame. Called by System after every
+    // TrackStereo / TrackRGBD; used only to move a second sensor's image
+    // from its own exposure time to the keyframe's.
+    void PushFramePose(double timestamp, const Sophus::SE3f& Tcw);
 
     // Copy out the dense cloud of the current map as x,y,z triples in the
     // ORB-SLAM3 world frame. Returns the number of points.
@@ -128,21 +169,32 @@ private:
         double t = 0.0;
         dense_mapping::DepthFrame frame;
     };
+    // Recent depth frames of one sensor, awaiting their keyframe.
+    struct DepthStream {
+        std::deque<TimedDepth> buffer;
+        double newest = -1.0;
+        std::uint64_t received = 0;
+    };
+
+    // What Step() should do about one (keyframe, sensor) pair this cycle.
+    enum class Pairing { Wait, GiveUp, Ready };
+    Pairing PairDepth(int sensor, double tKeyFrame, dense_mapping::DepthFrame& frame, bool& compensated,
+                      bool& uncompensated);
 
     Atlas* mpAtlas;
     const dense_mapping::DenseConfig mCfg;
-    const dense_mapping::Intrinsics mK;
+    const std::vector<Sensor> mvSensors;
 
-    // Recent depth frames awaiting their keyframe.
-    std::mutex mMutexDepth;
-    std::deque<TimedDepth> mDepthBuffer;
-    double mNewestDepthTime = -1.0;
-    std::uint64_t mnDepthFrames = 0;
+    std::mutex mMutexDepth; // guards mvStreams and mPoses
+    std::vector<DepthStream> mvStreams;
+    dense_mapping::PoseBuffer mPoses;
 
     // The map and its bookkeeping.
     std::mutex mMutexMap;
     dense_mapping::DenseMap mMap;
-    std::unordered_set<std::uint64_t> msNoDepth; // keyframes we gave up on
+    // Per keyframe, one bit per sensor: set once that sensor's depth has
+    // been integrated or given up on.
+    std::unordered_map<std::uint64_t, std::uint8_t> mResolved;
     Stats mStats;
 
     std::atomic<bool> mbFinishRequested{false};

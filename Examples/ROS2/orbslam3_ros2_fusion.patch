@@ -1,0 +1,140 @@
+diff -ruN a/config/stereo-inertial/orbslam3_stereo_far.yaml b/config/stereo-inertial/orbslam3_stereo_far.yaml
+--- a/config/stereo-inertial/orbslam3_stereo_far.yaml	2026-11-24 15:32:21.985619682 +1000
++++ b/config/stereo-inertial/orbslam3_stereo_far.yaml	2026-11-24 15:32:22.015620018 +1000
+@@ -173,6 +173,32 @@
+ DenseMapping.occThreshold: 0.50       # occupied when p > this
+ DenseMapping.occSavePath: "occupied_voxels.ply"   # written at shutdown; "" = do not save
+ 
++# Second depth camera fused into the same map. Sensor 1 is the camera SLAM tracks
++# (this file's Camera1); its depth arrives on camera/depth. Sensor 2 arrives on
++# camera/depth2. numSensors: 1 (or absent) = single camera, as before.
++DenseMapping.numSensors: 2
++DenseMapping.rangeWeighting: 1        # weight points by stereo depth accuracy, (f*b / z^2)^2
++DenseMapping.motionCompensation: 1    # move sensor 2's image by the tracked motion between its
++                                      # exposure and the keyframe's (the two pairs are not synchronised)
++DenseMapping.sensor1.minDepth: 0.2
++DenseMapping.sensor1.maxDepth: 8.0
++# Sensor 2 = stereo_near: 50 mm baseline, mounted 3.5 cm right of and 7 cm below
++# stereo_far's left eye, pitched 20 deg down.
++DenseMapping.sensor2.baseline: 0.05
++DenseMapping.sensor2.minDepth: 0.2
++DenseMapping.sensor2.maxDepth: 5.0
++DenseMapping.sensor2.syncTolerance: 0.035   # s; half a frame at 15 Hz
++# Pose of stereo_near's left optical frame in stereo_far's left optical frame
++# ( = inv(IMU.T_b_c1 of the far file) * IMU.T_b_c1 of the near file ).
++DenseMapping.sensor2.T_c1_s: !!opencv-matrix
++  rows: 4
++  cols: 4
++  dt: f
++  data: [1.0, 0.0, 0.0, 0.035,
++         0.0, 0.9396926, 0.3420201, 0.07,
++         0.0, -0.3420201, 0.9396926, 0.0,
++         0.0, 0.0, 0.0, 1.0]
++
+ Viewer.KeyFrameSize: 0.05
+ Viewer.KeyFrameLineWidth: 1.0
+ Viewer.GraphLineWidth: 0.9
+diff -ruN a/config/stereo-inertial/orbslam3_stereo_near.yaml b/config/stereo-inertial/orbslam3_stereo_near.yaml
+--- a/config/stereo-inertial/orbslam3_stereo_near.yaml	2026-11-24 15:32:21.991619749 +1000
++++ b/config/stereo-inertial/orbslam3_stereo_near.yaml	2026-11-24 15:32:22.015620018 +1000
+@@ -173,6 +173,32 @@
+ DenseMapping.occThreshold: 0.50       # occupied when p > this
+ DenseMapping.occSavePath: "occupied_voxels.ply"   # written at shutdown; "" = do not save
+ 
++# Second depth camera fused into the same map. Sensor 1 is the camera SLAM tracks
++# (this file's Camera1); its depth arrives on camera/depth. Sensor 2 arrives on
++# camera/depth2. numSensors: 1 (or absent) = single camera, as before.
++DenseMapping.numSensors: 2
++DenseMapping.rangeWeighting: 1        # weight points by stereo depth accuracy, (f*b / z^2)^2
++DenseMapping.motionCompensation: 1    # move sensor 2's image by the tracked motion between its
++                                      # exposure and the keyframe's (the two pairs are not synchronised)
++DenseMapping.sensor1.minDepth: 0.2
++DenseMapping.sensor1.maxDepth: 5.0
++# Sensor 2 = stereo_far: 120 mm baseline, level, mounted 3.5 cm left of and above
++# stereo_near's left eye.
++DenseMapping.sensor2.baseline: 0.12
++DenseMapping.sensor2.minDepth: 0.2
++DenseMapping.sensor2.maxDepth: 8.0
++DenseMapping.sensor2.syncTolerance: 0.035   # s; half a frame at 15 Hz
++# Pose of stereo_far's left optical frame in stereo_near's left optical frame
++# ( = inv(IMU.T_b_c1 of the near file) * IMU.T_b_c1 of the far file ).
++DenseMapping.sensor2.T_c1_s: !!opencv-matrix
++  rows: 4
++  cols: 4
++  dt: f
++  data: [1.0, 0.0, 0.0, -0.035,
++         0.0, 0.9396926, -0.3420201, -0.0657785,
++         0.0, 0.3420201, 0.9396926, -0.0239414,
++         0.0, 0.0, 0.0, 1.0]
++
+ Viewer.KeyFrameSize: 0.05
+ Viewer.KeyFrameLineWidth: 1.0
+ Viewer.GraphLineWidth: 0.9
+diff -ruN a/src/stereo/stereo-slam-node.cpp b/src/stereo/stereo-slam-node.cpp
+--- a/src/stereo/stereo-slam-node.cpp	2026-11-24 15:32:21.973619547 +1000
++++ b/src/stereo/stereo-slam-node.cpp	2026-11-24 15:32:22.015620018 +1000
+@@ -119,7 +119,19 @@
+         rclcpp::SubscriptionOptions depth_opts;
+         depth_opts.callback_group = depth_cb_group_;
+         depth_sub_ = this->create_subscription<ImageMsg>(
+-            "camera/depth", rclcpp::QoS(10), std::bind(&StereoSlamNode::GrabDepth, this, _1), depth_opts);
++            "camera/depth", rclcpp::QoS(10),
++            [this](const ImageMsg::ConstSharedPtr msg) { GrabDepth(msg, 0); }, depth_opts);
++
++        // Additional depth cameras (DenseMapping.numSensors > 1 in the settings file).
++        // Sensor n publishes on camera/depth<n>; remap it to the real topic.
++        for (int sensor = 1; sensor < dense_mapper_->GetNumSensors(); ++sensor)
++        {
++            const std::string topic = "camera/depth" + std::to_string(sensor + 1);
++            extra_depth_subs_.push_back(this->create_subscription<ImageMsg>(
++                topic, rclcpp::QoS(10), [this, sensor](const ImageMsg::ConstSharedPtr msg) { GrabDepth(msg, sensor); },
++                depth_opts));
++            RCLCPP_INFO(this->get_logger(), "Dense mapping: depth sensor %d on %s", sensor + 1, topic.c_str());
++        }
+ 
+         dense_cloud_pub_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("orb_slam3/dense_cloud", 1);
+ 
+@@ -250,7 +262,7 @@
+ // ---------------------------------------------------------------------------
+ // Dense mapping: depth intake and cloud publishing
+ // ---------------------------------------------------------------------------
+-void StereoSlamNode::GrabDepth(const ImageMsg::ConstSharedPtr msgDepth)
++void StereoSlamNode::GrabDepth(const ImageMsg::ConstSharedPtr msgDepth, int sensor)
+ {
+     if (!dense_mapper_)
+     {
+@@ -267,9 +279,10 @@
+         RCLCPP_ERROR(this->get_logger(), "cv_bridge depth exception: %s", e.what());
+         return;
+     }
+-    // The mapper pairs this image with the keyframe of the same timestamp, so the
+-    // stamp must be the one TrackStereo is given for the matching left image.
+-    dense_mapper_->PushDepth(cv_ptrDepth->image, Utility::StampToSec(msgDepth->header.stamp));
++    // The mapper pairs this image with a keyframe by timestamp. For sensor 0 the
++    // stamp must be the one TrackStereo is given for the matching left image; a
++    // further sensor is matched to the nearest keyframe within its tolerance.
++    dense_mapper_->PushDepth(cv_ptrDepth->image, Utility::StampToSec(msgDepth->header.stamp), sensor);
+ }
+ 
+ void StereoSlamNode::DenseCloudTimerCallback()
+diff -ruN a/src/stereo/stereo-slam-node.hpp b/src/stereo/stereo-slam-node.hpp
+--- a/src/stereo/stereo-slam-node.hpp	2026-11-24 15:32:21.980619625 +1000
++++ b/src/stereo/stereo-slam-node.hpp	2026-11-24 15:32:22.015620018 +1000
+@@ -50,7 +50,7 @@
+     void MapDataTimerCallback();
+ 
+     // ---- Dense mapping (only wired up when DenseMapping.enabled is 1 in the settings file) ----
+-    void GrabDepth(const ImageMsg::ConstSharedPtr msgDepth);
++    void GrabDepth(const ImageMsg::ConstSharedPtr msgDepth, int sensor);
+     void DenseCloudTimerCallback();
+ 
+     // ---- Service callbacks ----
+@@ -136,6 +136,8 @@
+     //      then none of the members below are created. ----
+     ORB_SLAM3::DenseMapping* dense_mapper_ = nullptr;
+     rclcpp::Subscription<ImageMsg>::SharedPtr depth_sub_;
++    // Further depth cameras fused into the same map: camera/depth2, camera/depth3, ...
++    std::vector<rclcpp::Subscription<ImageMsg>::SharedPtr> extra_depth_subs_;
+     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr dense_cloud_pub_;
+     rclcpp::CallbackGroup::SharedPtr depth_cb_group_;
+     rclcpp::CallbackGroup::SharedPtr dense_cb_group_;

@@ -196,6 +196,14 @@ if(Eigen3_FOUND)
     target_include_directories(test_OccupancyGrid PRIVATE ${HYBRID_MODULE_DIR}/include)
     target_link_libraries(test_OccupancyGrid PRIVATE ${HYBRID_GTEST_LIBS} Eigen3::Eigen)
     add_test(NAME OccupancyGrid COMMAND test_OccupancyGrid)
+
+    add_executable(test_DenseFusion
+        test_DenseFusion.cc
+        ${HYBRID_MODULE_DIR}/src/DenseMap.cc
+        ${HYBRID_MODULE_DIR}/src/OccupancyGrid.cc)
+    target_include_directories(test_DenseFusion PRIVATE ${HYBRID_MODULE_DIR}/include)
+    target_link_libraries(test_DenseFusion PRIVATE ${HYBRID_GTEST_LIBS} Eigen3::Eigen)
+    add_test(NAME DenseFusion COMMAND test_DenseFusion)
 else()
     message(STATUS "Eigen3 not found; skipping test_DenseMap")
 endif()

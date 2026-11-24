@@ -22,11 +22,11 @@
 
 #include "DenseMapping.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <iostream>
 #include <sstream>
-#include <unordered_map>
 
 #include "Atlas.h"
 #include "KeyFrame.h"
@@ -38,9 +38,14 @@ namespace ORB_SLAM3 {
 
 namespace {
 
-// A keyframe is given up on once the depth stream has moved this far
-// past its timestamp without a matching image turning up.
+// A keyframe/sensor pair is given up on once that sensor's depth stream
+// has moved this far past the keyframe without a matching image.
 constexpr double kGiveUpAfterS = 1.0;
+
+// Tracked motion between a keyframe and a nearby image is only trusted if
+// it is small; anything larger means the two poses straddle a map reset.
+constexpr float kMaxCompensationTransM = 1.0f;
+constexpr float kMaxCompensationRotRad = 0.5f;
 
 template <typename T>
 void readOptional(const cv::FileStorage& fs, const std::string& key, T& value)
@@ -66,12 +71,42 @@ bool readFloat(const cv::FileStorage& fs, const std::string& a, const std::strin
     return false;
 }
 
+// Read a 4x4 rigid transform. Returns false if the key is absent or is not
+// a 4x4 matrix with a proper rotation in its upper-left block.
+bool readTransform(const cv::FileStorage& fs, const std::string& key, dense_mapping::Pose& T)
+{
+    cv::FileNode node = fs[key];
+    if (node.empty())
+        return false;
+    cv::Mat m;
+    node >> m;
+    if (m.rows != 4 || m.cols != 4)
+        return false;
+    m.convertTo(m, CV_32F);
+    Eigen::Matrix3f R;
+    Eigen::Vector3f t;
+    for (int r = 0; r < 3; ++r)
+    {
+        for (int c = 0; c < 3; ++c)
+            R(r, c) = m.at<float>(r, c);
+        t(r) = m.at<float>(r, 3);
+    }
+    if (!((R * R.transpose() - Eigen::Matrix3f::Identity()).norm() < 1e-2f) || !(R.determinant() > 0.0f))
+        return false;
+    // Re-orthonormalise: YAML values are typically given to 6-7 digits.
+    T = dense_mapping::Pose::Identity();
+    T.linear() = Eigen::Quaternionf(R).normalized().toRotationMatrix();
+    T.translation() = t;
+    return true;
+}
+
 } // namespace
 
 bool DenseMapping::LoadConfig(const std::string& strSettingsFile, dense_mapping::DenseConfig& cfg,
-                              dense_mapping::Intrinsics& K)
+                              std::vector<Sensor>& sensors)
 {
     cfg = dense_mapping::DenseConfig();
+    sensors.clear();
     cv::FileStorage fs(strSettingsFile, cv::FileStorage::READ);
     if (!fs.isOpened())
         return false;
@@ -93,6 +128,14 @@ bool DenseMapping::LoadConfig(const std::string& strSettingsFile, dense_mapping:
     readOptional(fs, "DenseMapping.syncTolerance", cfg.depth_sync_tolerance_s);
     readOptional(fs, "DenseMapping.pollPeriodMs", cfg.poll_period_ms);
     readOptional(fs, "DenseMapping.maxReintegrationsPerCycle", cfg.max_reintegrations_per_cycle);
+    {
+        int flag = cfg.range_weighting ? 1 : 0;
+        readOptional(fs, "DenseMapping.rangeWeighting", flag);
+        cfg.range_weighting = flag != 0;
+        flag = cfg.motion_compensation ? 1 : 0;
+        readOptional(fs, "DenseMapping.motionCompensation", flag);
+        cfg.motion_compensation = flag != 0;
+    }
     {
         int occupancy = 0;
         readOptional(fs, "DenseMapping.occupancy", occupancy);
@@ -125,12 +168,16 @@ bool DenseMapping::LoadConfig(const std::string& strSettingsFile, dense_mapping:
     cfg.poll_period_ms = std::max(1, cfg.poll_period_ms);
     cfg.max_reintegrations_per_cycle = std::max(1, cfg.max_reintegrations_per_cycle);
 
-    // Left camera intrinsics: "Camera1.*" in File.version 1.0 settings,
-    // "Camera.*" in the older format.
-    const bool ok = readFloat(fs, "Camera1.fx", "Camera.fx", K.fx) && readFloat(fs, "Camera1.fy", "Camera.fy", K.fy)
-                    && readFloat(fs, "Camera1.cx", "Camera.cx", K.cx)
-                    && readFloat(fs, "Camera1.cy", "Camera.cy", K.cy);
-    if (!ok || K.fx <= 0.0f || K.fy <= 0.0f || cfg.voxel_size_m <= 0.0f || cfg.max_depth_m <= cfg.min_depth_m)
+    // ---- Sensor 1: the camera SLAM tracks ----
+    // Intrinsics: "Camera1.*" in File.version 1.0 settings, "Camera.*" in
+    // the older format.
+    Sensor primary;
+    const bool ok = readFloat(fs, "Camera1.fx", "Camera.fx", primary.K.fx)
+                    && readFloat(fs, "Camera1.fy", "Camera.fy", primary.K.fy)
+                    && readFloat(fs, "Camera1.cx", "Camera.cx", primary.K.cx)
+                    && readFloat(fs, "Camera1.cy", "Camera.cy", primary.K.cy);
+    if (!ok || primary.K.fx <= 0.0f || primary.K.fy <= 0.0f || cfg.voxel_size_m <= 0.0f
+        || cfg.max_depth_m <= cfg.min_depth_m)
     {
         std::cerr << "[Dense] DenseMapping.enabled is 1 but the settings are unusable "
                   << "(need Camera1.fx/fy/cx/cy, voxelSize > 0, maxDepth > minDepth). Dense mapping is OFF."
@@ -138,17 +185,82 @@ bool DenseMapping::LoadConfig(const std::string& strSettingsFile, dense_mapping:
         cfg.enabled = false;
         return false;
     }
+    primary.min_depth_m = cfg.min_depth_m;
+    primary.max_depth_m = cfg.max_depth_m;
+    primary.sync_tolerance_s = cfg.depth_sync_tolerance_s;
+    readOptional(fs, "DenseMapping.sensor1.minDepth", primary.min_depth_m);
+    readOptional(fs, "DenseMapping.sensor1.maxDepth", primary.max_depth_m);
+    {
+        // Baseline: explicit key, else the stereo extrinsics, else bf / fx.
+        dense_mapping::Pose Tc1c2;
+        float bf = 0.0f;
+        if (readTransform(fs, "Stereo.T_c1_c2", Tc1c2))
+            primary.baseline_m = Tc1c2.translation().norm();
+        else if (readFloat(fs, "Camera.bf", "Stereo.bf", bf))
+            primary.baseline_m = bf / primary.K.fx;
+        readOptional(fs, "DenseMapping.sensor1.baseline", primary.baseline_m);
+    }
+    sensors.push_back(primary);
+
+    // ---- Sensors 2..N: further depth cameras rigidly mounted to sensor 1 ----
+    int numSensors = 1;
+    readOptional(fs, "DenseMapping.numSensors", numSensors);
+    numSensors = std::min(kMaxSensors, std::max(1, numSensors));
+    for (int i = 2; i <= numSensors; ++i)
+    {
+        const std::string prefix = "DenseMapping.sensor" + std::to_string(i) + ".";
+        Sensor s;
+        s.K = primary.K; // same model unless overridden
+        readOptional(fs, prefix + "fx", s.K.fx);
+        readOptional(fs, prefix + "fy", s.K.fy);
+        readOptional(fs, prefix + "cx", s.K.cx);
+        readOptional(fs, prefix + "cy", s.K.cy);
+        s.min_depth_m = cfg.min_depth_m;
+        s.max_depth_m = cfg.max_depth_m;
+        readOptional(fs, prefix + "minDepth", s.min_depth_m);
+        readOptional(fs, prefix + "maxDepth", s.max_depth_m);
+        readOptional(fs, prefix + "baseline", s.baseline_m);
+        // A second camera is not usually synchronised with the first:
+        // accept the nearest image within half a 15 Hz frame by default.
+        s.sync_tolerance_s = 0.035;
+        readOptional(fs, prefix + "syncTolerance", s.sync_tolerance_s);
+
+        if (!readTransform(fs, prefix + "T_c1_s", s.T_c1_s) || s.K.fx <= 0.0f || s.K.fy <= 0.0f
+            || s.max_depth_m <= s.min_depth_m)
+        {
+            std::cerr << "[Dense] Sensor " << i << " is unusable: " << prefix
+                      << "T_c1_s must be a 4x4 rigid transform (pose of that sensor's left optical frame in the "
+                      << "SLAM camera frame), with fx, fy > 0 and maxDepth > minDepth. Sensors " << i
+                      << " and above are ignored." << std::endl;
+            break;
+        }
+        sensors.push_back(s);
+    }
     return true;
 }
 
-DenseMapping::DenseMapping(Atlas* pAtlas, const dense_mapping::DenseConfig& cfg, const dense_mapping::Intrinsics& K)
-    : mpAtlas(pAtlas), mCfg(cfg), mK(K), mMap(cfg)
+DenseMapping::DenseMapping(Atlas* pAtlas, const dense_mapping::DenseConfig& cfg, const std::vector<Sensor>& sensors)
+    : mpAtlas(pAtlas), mCfg(cfg),
+      mvSensors(sensors.begin(), sensors.begin() + std::min<std::size_t>(sensors.size(), kMaxSensors)),
+      mvStreams(mvSensors.size()), mMap(cfg)
 {
     if (Verbose::on)
-        std::cout << "[Dense] ON (decimation " << mCfg.decimation << ", depth " << mCfg.min_depth_m << "-"
-                  << mCfg.max_depth_m << " m, voxel " << mCfg.voxel_size_m << " m, occupancy "
-                  << (mCfg.occupancy ? "ON" : "OFF") << (mCfg.occupancy ? " voxel " : "")
-                  << (mCfg.occupancy ? std::to_string(mCfg.occ_voxel_size_m) : std::string()) << ")" << std::endl;
+    {
+        std::cout << "[Dense] ON (decimation " << mCfg.decimation << ", voxel " << mCfg.voxel_size_m
+                  << " m, occupancy " << (mCfg.occupancy ? "ON" : "OFF");
+        if (mCfg.occupancy)
+            std::cout << " voxel " << mCfg.occ_voxel_size_m << " m";
+        std::cout << ", " << mvSensors.size() << " sensor" << (mvSensors.size() == 1 ? "" : "s") << ")" << std::endl;
+        for (std::size_t i = 0; i < mvSensors.size(); ++i)
+        {
+            const Sensor& s = mvSensors[i];
+            const Eigen::Vector3f t = s.T_c1_s.translation();
+            std::cout << "[Dense]   sensor " << (i + 1) << ": depth " << s.min_depth_m << "-" << s.max_depth_m
+                      << " m, baseline " << s.baseline_m << " m, sync tolerance " << s.sync_tolerance_s
+                      << " s, offset from SLAM camera [" << t.x() << " " << t.y() << " " << t.z() << "] m"
+                      << std::endl;
+        }
+    }
     mThread = std::thread(&DenseMapping::Run, this);
 }
 
@@ -162,18 +274,20 @@ void DenseMapping::RequestFinish()
         mThread.join();
 }
 
-void DenseMapping::PushDepth(const cv::Mat& depth, double timestamp)
+void DenseMapping::PushDepth(const cv::Mat& depth, double timestamp, int sensor)
 {
-    if (depth.empty())
+    if (depth.empty() || sensor < 0 || sensor >= GetNumSensors())
         return;
+    const Sensor& s = mvSensors[static_cast<std::size_t>(sensor)];
 
     TimedDepth td;
     td.t = timestamp;
     if (depth.type() == CV_32FC1)
-        td.frame = dense_mapping::decimate_depth_f32(depth.ptr<float>(0), depth.cols, depth.rows, depth.step, mK, mCfg);
+        td.frame = dense_mapping::decimate_depth_f32(depth.ptr<float>(0), depth.cols, depth.rows, depth.step, s.K,
+                                                     mCfg.decimation, s.min_depth_m, s.max_depth_m);
     else if (depth.type() == CV_16UC1)
         td.frame = dense_mapping::decimate_depth_u16(depth.ptr<std::uint16_t>(0), depth.cols, depth.rows, depth.step,
-                                                     mK, mCfg);
+                                                     s.K, mCfg.decimation, s.min_depth_m, s.max_depth_m);
     else
     {
         static bool warned = false;
@@ -187,11 +301,24 @@ void DenseMapping::PushDepth(const cv::Mat& depth, double timestamp)
     }
 
     std::lock_guard<std::mutex> lock(mMutexDepth);
-    ++mnDepthFrames;
-    mNewestDepthTime = std::max(mNewestDepthTime, timestamp);
-    mDepthBuffer.push_back(std::move(td));
-    while (mDepthBuffer.size() > static_cast<std::size_t>(mCfg.depth_buffer_frames))
-        mDepthBuffer.pop_front();
+    DepthStream& stream = mvStreams[static_cast<std::size_t>(sensor)];
+    ++stream.received;
+    stream.newest = std::max(stream.newest, timestamp);
+    stream.buffer.push_back(std::move(td));
+    while (stream.buffer.size() > static_cast<std::size_t>(mCfg.depth_buffer_frames))
+        stream.buffer.pop_front();
+}
+
+void DenseMapping::PushFramePose(double timestamp, const Sophus::SE3f& Tcw)
+{
+    if (mvSensors.size() < 2 || !mCfg.motion_compensation)
+        return; // only a second sensor ever needs it
+    const Sophus::SE3f Twc = Tcw.inverse();
+    dense_mapping::Pose T = dense_mapping::Pose::Identity();
+    T.linear() = Twc.rotationMatrix();
+    T.translation() = Twc.translation();
+    std::lock_guard<std::mutex> lock(mMutexDepth);
+    mPoses.push(timestamp, T);
 }
 
 void DenseMapping::Run()
@@ -225,6 +352,63 @@ void DenseMapping::Run()
 
         std::this_thread::sleep_for(std::chrono::milliseconds(mCfg.poll_period_ms));
     }
+}
+
+DenseMapping::Pairing DenseMapping::PairDepth(int sensor, double tKeyFrame, dense_mapping::DepthFrame& frame,
+                                              bool& compensated, bool& uncompensated)
+{
+    compensated = uncompensated = false;
+    const Sensor& s = mvSensors[static_cast<std::size_t>(sensor)];
+
+    std::lock_guard<std::mutex> lock(mMutexDepth);
+    DepthStream& stream = mvStreams[static_cast<std::size_t>(sensor)];
+    const bool streamMovedOn = stream.newest > tKeyFrame + kGiveUpAfterS;
+
+    auto best = stream.buffer.end();
+    double bestDt = s.sync_tolerance_s;
+    for (auto it = stream.buffer.begin(); it != stream.buffer.end(); ++it)
+    {
+        const double dt = std::fabs(it->t - tKeyFrame);
+        if (dt <= bestDt)
+        {
+            bestDt = dt;
+            best = it;
+        }
+    }
+    if (best == stream.buffer.end())
+        return streamMovedOn ? Pairing::GiveUp : Pairing::Wait;
+
+    // The image was taken bestDt away from the keyframe. Find where the
+    // camera was at that moment, relative to where it was at the keyframe.
+    dense_mapping::Pose T_kf_cam = dense_mapping::Pose::Identity();
+    if (bestDt > 1e-6)
+    {
+        bool have = false;
+        if (mCfg.motion_compensation)
+        {
+            dense_mapping::Pose rel;
+            if (mPoses.relative(tKeyFrame, best->t, rel))
+            {
+                const float angle = Eigen::AngleAxisf(rel.linear()).angle();
+                if (rel.translation().norm() <= kMaxCompensationTransM && std::fabs(angle) <= kMaxCompensationRotRad)
+                {
+                    T_kf_cam = rel;
+                    have = true;
+                }
+            }
+            else if (mPoses.newest() < std::max(tKeyFrame, best->t) && !streamMovedOn)
+                return Pairing::Wait; // the frame pose that brackets it has not been tracked yet
+        }
+        compensated = have;
+        uncompensated = !have;
+    }
+
+    frame = std::move(best->frame);
+    stream.buffer.erase(best);
+    frame.sensor = sensor;
+    frame.T_cam_sensor = T_kf_cam * s.T_c1_s;
+    frame.fb = (mCfg.range_weighting && s.baseline_m > 0.0f) ? s.K.fx * s.baseline_m : 0.0f;
+    return Pairing::Ready;
 }
 
 void DenseMapping::Step()
@@ -267,58 +451,49 @@ void DenseMapping::Step()
         if (!seen.count(id) && mMap.remove_keyframe(id))
             ++mStats.removed;
     }
-    for (auto it = msNoDepth.begin(); it != msNoDepth.end();)
-        it = seen.count(*it) ? std::next(it) : msNoDepth.erase(it);
+    for (auto it = mResolved.begin(); it != mResolved.end();)
+        it = seen.count(it->first) ? std::next(it) : mResolved.erase(it);
 
-    // ---- 3. New keyframes: pair with the depth image of the same time ----
+    // ---- 3. Pair each keyframe with a depth image from every sensor ----
+    const int numSensors = GetNumSensors();
+    const std::uint8_t allResolved = static_cast<std::uint8_t>((1u << numSensors) - 1u);
     for (const auto& kv: seen)
     {
         const std::uint64_t id = kv.first;
         const Seen& s = kv.second;
-        if (mMap.has_keyframe(id) || msNoDepth.count(id))
+        std::uint8_t& resolved = mResolved[id];
+        if (resolved == allResolved)
             continue;
 
-        dense_mapping::DepthFrame frame;
-        bool found = false;
-        bool giveUp = false;
+        for (int sensor = 0; sensor < numSensors; ++sensor)
         {
-            std::lock_guard<std::mutex> lockDepth(mMutexDepth);
-            auto best = mDepthBuffer.end();
-            double bestDt = mCfg.depth_sync_tolerance_s;
-            for (auto it = mDepthBuffer.begin(); it != mDepthBuffer.end(); ++it)
-            {
-                const double dt = std::fabs(it->t - s.t);
-                if (dt <= bestDt)
-                {
-                    bestDt = dt;
-                    best = it;
-                }
-            }
-            if (best != mDepthBuffer.end())
-            {
-                frame = std::move(best->frame);
-                mDepthBuffer.erase(best);
-                found = true;
-            }
-            else if (mNewestDepthTime > s.t + kGiveUpAfterS)
-                giveUp = true;
-        }
+            const std::uint8_t bit = static_cast<std::uint8_t>(1u << sensor);
+            if (resolved & bit)
+                continue;
 
-        if (found)
-        {
-            const Timing::TimePoint tStart = Timing::Now();
-            if (mMap.insert_keyframe(id, s.Twc, std::move(frame), s.current))
+            dense_mapping::DepthFrame frame;
+            bool compensated = false, uncompensated = false;
+            const Pairing pairing = PairDepth(sensor, s.t, frame, compensated, uncompensated);
+            if (pairing == Pairing::Wait)
+                continue;
+            resolved |= bit;
+            if (pairing == Pairing::GiveUp)
             {
-                Timing::Add(Timing::DENSE_INTEGRATE, Timing::MsSince(tStart));
-                ++mStats.integrated;
+                ++mStats.no_depth;
+                ++mStats.sensor_no_depth[static_cast<std::size_t>(sensor)];
+                continue;
             }
-            else
-                msNoDepth.insert(id); // image held no valid depth
-        }
-        else if (giveUp)
-        {
-            msNoDepth.insert(id);
-            ++mStats.no_depth;
+
+            const Timing::TimePoint tStart = Timing::Now();
+            const bool ok = mMap.has_keyframe(id) ? mMap.add_scan(id, std::move(frame))
+                                                  : mMap.insert_keyframe(id, s.Twc, std::move(frame), s.current);
+            if (!ok)
+                continue; // the image held no valid depth in range
+            Timing::Add(Timing::DENSE_INTEGRATE, Timing::MsSince(tStart));
+            ++mStats.integrated;
+            ++mStats.sensor_integrated[static_cast<std::size_t>(sensor)];
+            mStats.motion_compensated += compensated;
+            mStats.motion_uncompensated += uncompensated;
         }
     }
 
@@ -384,19 +559,33 @@ DenseMapping::Stats DenseMapping::GetStats()
         s.occupancy_blocks = mMap.occupancy() ? mMap.occupancy()->num_blocks() : 0;
     }
     std::lock_guard<std::mutex> lock(mMutexDepth);
-    s.depth_frames = mnDepthFrames;
+    s.depth_frames = 0;
+    for (std::size_t i = 0; i < mvStreams.size(); ++i)
+    {
+        s.sensor_depth_frames[i] = mvStreams[i].received;
+        s.depth_frames += mvStreams[i].received;
+    }
     return s;
 }
 
 std::string DenseMapping::StatusLine()
 {
     const Stats s = GetStats();
+    const std::size_t n = mvSensors.size();
     std::ostringstream os;
     os << "[Dense] depth images " << s.depth_frames << ", atlas keyframes " << s.atlas_keyframes << ", integrated "
        << s.integrated << " (in map " << s.active_keyframes << "/" << s.keyframes << "), reintegrated "
        << s.reintegrated << ", removed " << s.removed << ", no_depth " << s.no_depth << ", voxels " << s.voxels;
     if (mCfg.occupancy)
         os << ", occupancy blocks " << s.occupancy_blocks;
+    if (n > 1)
+    {
+        for (std::size_t i = 0; i < n; ++i)
+            os << "\n[Dense]   sensor " << (i + 1) << ": depth images " << s.sensor_depth_frames[i] << ", integrated "
+               << s.sensor_integrated[i] << ", no_depth " << s.sensor_no_depth[i];
+        os << "\n[Dense]   motion-compensated " << s.motion_compensated << ", placed without compensation "
+           << s.motion_uncompensated;
+    }
     if (s.atlas_keyframes > 0 && s.integrated == 0)
     {
         if (s.depth_frames == 0)
@@ -407,6 +596,10 @@ std::string DenseMapping::StatusLine()
                << "stamp equals the left image stamp (DenseMapping.syncTolerance) and that depths fall inside "
                << "[minDepth, maxDepth].";
     }
+    for (std::size_t i = 1; i < n; ++i)
+        if (s.atlas_keyframes > 5 && s.sensor_depth_frames[i] == 0)
+            os << "\n[Dense] WARNING: sensor " << (i + 1) << " has delivered no depth image: check that camera/depth"
+               << (i + 1) << " is remapped to its depth topic.";
     return os.str();
 }
 
