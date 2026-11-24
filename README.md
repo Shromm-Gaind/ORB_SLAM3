@@ -79,6 +79,7 @@ include/DenseMapping.h, src/DenseMapping.cc   dense mapping thread (Atlas pollin
 include/PoseBuffer.h                          tracked-pose history for motion compensation
 Examples/ROS2/orbslam3_ros2_occupancy.patch   occupancy topics for the stereo ROS 2 node
 Examples/ROS2/orbslam3_ros2_fusion.patch      second depth camera for the stereo ROS 2 node
+Examples/ROS2/orbslam3_ros2_publish_throttle.patch   map publishing that scales with map size
 Vocabulary/train_vocab.cc           offline DBoW2 vocabulary training
 Tests/                              unit tests (GoogleTest) and Python parity dump
 Examples/ROS2/...                   stereo ROS 2 node
@@ -230,6 +231,7 @@ feature is off. `GetCloud()` returns the points in the ORB-SLAM3 world frame.
 | `DenseMapping.syncTolerance` | 0.005 | Largest depth-to-keyframe timestamp difference, s |
 | `DenseMapping.pollPeriodMs` | 50 | Atlas polling period |
 | `DenseMapping.maxReintegrationsPerCycle` | 20 | Bounds the work per cycle after a loop closure |
+| `DenseMapping.reintegrateBudgetMs` | 100 | Re-integration also stops for the cycle after this long, so new keyframes are not kept waiting |
 | `DenseMapping.savePath` | "" | If set, a binary PLY of the dense cloud is written at shutdown |
 
 With `System.Verbose: 1` a `[Dense]` line is printed every few seconds while
@@ -267,6 +269,14 @@ returns the voxel centres of either state. The ROS 2 node publishes them as
 `orb_slam3/occupied_voxels` and `orb_slam3/free_voxels`
 (`Examples/ROS2/orbslam3_ros2_occupancy.patch`, applied with `git apply` in
 the node repository).
+
+These topics carry the whole map, so each publish costs time proportional to
+its size, and the dense mapper waits while the map is being read. With
+`Examples/ROS2/orbslam3_ros2_publish_throttle.patch` the node spends at most
+a fraction `dense_publish_max_duty` (default 0.1) of wall time publishing:
+the interval between publishes grows with the map. They are for looking at;
+a planner should call `QueryOccupancy` instead. `free_voxels` is by far the
+largest (millions of points); leave it unsubscribed unless you need it.
 
 Pixels with no valid depth, or beyond `maxDepth`, cast no ray at all, so they
 neither mark nor clear anything.

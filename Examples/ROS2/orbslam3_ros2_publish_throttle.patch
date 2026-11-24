@@ -1,0 +1,75 @@
+--- a/src/stereo/stereo-slam-node.hpp
++++ b/src/stereo/stereo-slam-node.hpp
+@@ -1,6 +1,7 @@
+ #ifndef __STEREO_SLAM_NODE_HPP__
+ #define __STEREO_SLAM_NODE_HPP__
+ 
++#include <chrono>
+ #include <Eigen/Geometry>
+ #include <atomic>
+ #include <cv_bridge/cv_bridge.hpp>
+@@ -144,6 +145,12 @@
+     rclcpp::TimerBase::SharedPtr dense_timer_;
+     double dense_publish_rate_hz_ = 1.0;
+     uint64_t dense_last_revision_ = 0;
++    // Building and sending the whole map costs time proportional to its
++    // size, and the dense mapper waits while the map is being read. So the
++    // gap between publishes grows with the map: publishing takes at most this
++    // fraction of wall time (dense_publish_max_duty parameter).
++    double dense_publish_max_duty_ = 0.1;
++    std::chrono::steady_clock::time_point dense_next_publish_{};
+     size_t dense_last_sub_count_ = 0;
+     // Occupancy grid topics (only created when DenseMapping.occupancy is 1)
+     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr occupied_voxels_pub_;
+--- a/src/stereo/stereo-slam-node.cpp
++++ b/src/stereo/stereo-slam-node.cpp
+@@ -104,6 +104,11 @@
+     {
+         dense_publish_rate_hz_ = 1.0;
+     }
++    dense_publish_max_duty_ = this->declare_parameter<double>("dense_publish_max_duty", 0.1);
++    if (dense_publish_max_duty_ <= 0.0 || dense_publish_max_duty_ > 1.0)
++    {
++        dense_publish_max_duty_ = 0.1;
++    }
+     dense_mapper_ = m_SLAM->GetDenseMapper();
+     if (dense_mapper_)
+     {
+@@ -291,6 +296,15 @@
+     {
+         return;
+     }
++    // Still paying off the previous publish (see dense_publish_max_duty_).
++    // The revision is left unread, so nothing is missed: the next tick that
++    // gets through publishes the map as it is then.
++    const auto tick_start = std::chrono::steady_clock::now();
++    if (tick_start < dense_next_publish_)
++    {
++        return;
++    }
++    bool published = false;
+     // One revision check per tick covers all dense topics: each is republished
+     // when the map changed, or when it has just gained a subscriber.
+     const uint64_t revision = dense_mapper_->GetRevision();
+@@ -324,6 +338,7 @@
+             dst[3 * i + 2] = p.z();
+         }
+         pub->publish(makeCloud(std::move(data), n, map_frame_id_, stamp));
++        published = true;
+     };
+ 
+     publish(dense_cloud_pub_, dense_last_sub_count_,
+@@ -334,6 +349,13 @@
+     publish(free_voxels_pub_, free_last_sub_count_, [this](std::vector<float>& xyz) {
+         return dense_mapper_->GetOccupancy(dense_mapping::Occupancy::Free, xyz);
+     });
++
++    if (published)
++    {
++        const auto spent = std::chrono::steady_clock::now() - tick_start;
++        dense_next_publish_ = tick_start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
++                                               spent / dense_publish_max_duty_);
++    }
+ }
+ 
+ // ---------------------------------------------------------------------------

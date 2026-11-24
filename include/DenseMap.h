@@ -94,6 +94,7 @@ struct DenseConfig {
     double depth_sync_tolerance_s = 0.005; // max |t_depth - t_keyframe|
     int poll_period_ms = 50;               // how often the Atlas is polled
     int max_reintegrations_per_cycle = 20; // bounds the work done after a loop closure
+    int reintegrate_budget_ms = 100;       // ... and the time: re-integration stops for the cycle after this
     std::string save_path;                 // PLY written at shutdown; empty = do not save
 };
 

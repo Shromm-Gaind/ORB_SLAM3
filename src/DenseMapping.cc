@@ -23,10 +23,13 @@
 #include "DenseMapping.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <iostream>
 #include <sstream>
+#include <thread>
+#include <vector>
 
 #include "Atlas.h"
 #include "KeyFrame.h"
@@ -128,6 +131,7 @@ bool DenseMapping::LoadConfig(const std::string& strSettingsFile, dense_mapping:
     readOptional(fs, "DenseMapping.syncTolerance", cfg.depth_sync_tolerance_s);
     readOptional(fs, "DenseMapping.pollPeriodMs", cfg.poll_period_ms);
     readOptional(fs, "DenseMapping.maxReintegrationsPerCycle", cfg.max_reintegrations_per_cycle);
+    readOptional(fs, "DenseMapping.reintegrateBudgetMs", cfg.reintegrate_budget_ms);
     {
         int flag = cfg.range_weighting ? 1 : 0;
         readOptional(fs, "DenseMapping.rangeWeighting", flag);
@@ -167,6 +171,7 @@ bool DenseMapping::LoadConfig(const std::string& strSettingsFile, dense_mapping:
     cfg.depth_buffer_frames = std::max(1, cfg.depth_buffer_frames);
     cfg.poll_period_ms = std::max(1, cfg.poll_period_ms);
     cfg.max_reintegrations_per_cycle = std::max(1, cfg.max_reintegrations_per_cycle);
+    cfg.reintegrate_budget_ms = std::max(1, cfg.reintegrate_budget_ms);
 
     // ---- Sensor 1: the camera SLAM tracks ----
     // Intrinsics: "Camera1.*" in File.version 1.0 settings, "Camera.*" in
@@ -445,26 +450,40 @@ void DenseMapping::Step()
         }
     }
 
-    std::lock_guard<std::mutex> lockMap(mMutexMap);
-    mStats.atlas_keyframes = seen.size();
+    // The map lock is taken per operation, never for the whole cycle, so a
+    // reader (GetCloud, QueryOccupancy, ...) waits for one scan at most.
 
     // ---- 2. Drop keyframes that no longer exist (culled, or map reset) ----
-    for (std::uint64_t id: mMap.keyframe_ids())
     {
-        if (!seen.count(id) && mMap.remove_keyframe(id))
-            ++mStats.removed;
+        std::lock_guard<std::mutex> lockMap(mMutexMap);
+        mStats.atlas_keyframes = seen.size();
+        for (std::uint64_t id: mMap.keyframe_ids())
+        {
+            if (!seen.count(id) && mMap.remove_keyframe(id))
+                ++mStats.removed;
+        }
     }
     for (auto it = mResolved.begin(); it != mResolved.end();)
         it = seen.count(it->first) ? std::next(it) : mResolved.erase(it);
 
-    // ---- 3. Pair each keyframe with a depth image from every sensor ----
+    // ---- 3a. Claim a depth image for every (keyframe, sensor) still open ----
+    // Cheap (the images were decimated on arrival), and done for all of them
+    // before any integration: the depth buffer only holds a couple of
+    // seconds, so an image must not wait in it behind the slow work below.
+    struct Pending {
+        std::uint64_t id;
+        int sensor;
+        dense_mapping::DepthFrame frame;
+        bool compensated;
+        bool uncompensated;
+    };
+    std::vector<Pending> pending;
+    std::array<std::uint64_t, kMaxSensors> gaveUp{};
     const int numSensors = GetNumSensors();
     const std::uint8_t allResolved = static_cast<std::uint8_t>((1u << numSensors) - 1u);
     for (const auto& kv: seen)
     {
-        const std::uint64_t id = kv.first;
-        const Seen& s = kv.second;
-        std::uint8_t& resolved = mResolved[id];
+        std::uint8_t& resolved = mResolved[kv.first];
         if (resolved == allResolved)
             continue;
 
@@ -474,41 +493,70 @@ void DenseMapping::Step()
             if (resolved & bit)
                 continue;
 
-            dense_mapping::DepthFrame frame;
-            bool compensated = false, uncompensated = false;
-            const Pairing pairing = PairDepth(sensor, s.t, frame, compensated, uncompensated);
+            Pending p;
+            p.id = kv.first;
+            p.sensor = sensor;
+            const Pairing pairing = PairDepth(sensor, kv.second.t, p.frame, p.compensated, p.uncompensated);
             if (pairing == Pairing::Wait)
                 continue;
             resolved |= bit;
             if (pairing == Pairing::GiveUp)
-            {
-                ++mStats.no_depth;
-                ++mStats.sensor_no_depth[static_cast<std::size_t>(sensor)];
-                continue;
-            }
-
-            const Timing::TimePoint tStart = Timing::Now();
-            const bool ok = mMap.has_keyframe(id) ? mMap.add_scan(id, std::move(frame))
-                                                  : mMap.insert_keyframe(id, s.Twc, std::move(frame), s.current);
-            if (!ok)
-                continue; // the image held no valid depth in range
-            Timing::Add(Timing::DENSE_INTEGRATE, Timing::MsSince(tStart));
-            ++mStats.integrated;
-            ++mStats.sensor_integrated[static_cast<std::size_t>(sensor)];
-            mStats.motion_compensated += compensated;
-            mStats.motion_uncompensated += uncompensated;
+                ++gaveUp[static_cast<std::size_t>(sensor)];
+            else
+                pending.push_back(std::move(p));
+        }
+    }
+    // Oldest keyframe first, the SLAM camera's own image before the others.
+    std::sort(pending.begin(), pending.end(), [](const Pending& a, const Pending& b) {
+        return a.id != b.id ? a.id < b.id : a.sensor < b.sensor;
+    });
+    {
+        std::lock_guard<std::mutex> lockMap(mMutexMap);
+        for (int sensor = 0; sensor < numSensors; ++sensor)
+        {
+            mStats.no_depth += gaveUp[static_cast<std::size_t>(sensor)];
+            mStats.sensor_no_depth[static_cast<std::size_t>(sensor)] += gaveUp[static_cast<std::size_t>(sensor)];
         }
     }
 
+    // ---- 3b. Integrate them ----
+    for (Pending& p: pending)
+    {
+        if (mbFinishRequested)
+            return;
+        {
+            std::lock_guard<std::mutex> lockMap(mMutexMap);
+            const Seen& s = seen[p.id];
+            const Timing::TimePoint tStart = Timing::Now();
+            const bool ok = mMap.has_keyframe(p.id) ? mMap.add_scan(p.id, std::move(p.frame))
+                                                    : mMap.insert_keyframe(p.id, s.Twc, std::move(p.frame), s.current);
+            if (ok) // otherwise the image held no valid depth in range
+            {
+                Timing::Add(Timing::DENSE_INTEGRATE, Timing::MsSince(tStart));
+                ++mStats.integrated;
+                ++mStats.sensor_integrated[static_cast<std::size_t>(p.sensor)];
+                mStats.motion_compensated += p.compensated;
+                mStats.motion_uncompensated += p.uncompensated;
+            }
+        }
+        std::this_thread::yield(); // let a waiting reader in
+    }
+
     // ---- 4. Existing keyframes: follow map membership and pose changes ----
-    // Bounded per cycle so that a loop closure, which moves every
-    // keyframe at once, is absorbed over several cycles instead of
-    // holding the map lock for seconds.
+    // Bounded per cycle, by count and by time, so that a loop closure, which
+    // moves every keyframe at once, is absorbed over several cycles: new
+    // keyframes (step 3) are never kept waiting long behind it.
     // Taking keyframes of a non-current map out of the grid is NOT
     // bounded: the two maps have unrelated world frames, so they must
     // never be shown together.
+    std::vector<std::uint64_t> ids;
+    {
+        std::lock_guard<std::mutex> lockMap(mMutexMap);
+        ids = mMap.keyframe_ids();
+    }
     int budget = mCfg.max_reintegrations_per_cycle;
-    for (std::uint64_t id: mMap.keyframe_ids())
+    const Timing::TimePoint tBudget = Timing::Now();
+    for (std::uint64_t id: ids)
     {
         auto it = seen.find(id);
         if (it == seen.end())
@@ -517,22 +565,38 @@ void DenseMapping::Step()
 
         if (!s.current)
         {
+            std::lock_guard<std::mutex> lockMap(mMutexMap);
             mMap.set_active(id, false);
             continue;
         }
         if (budget <= 0)
             continue;
-        // Inactive keyframes take the new pose without touching the grid,
-        // so update first and activate second.
-        const Timing::TimePoint tStart = Timing::Now();
-        if (mMap.update_pose(id, s.Twc))
+        if (Timing::MsSince(tBudget) > static_cast<double>(mCfg.reintegrate_budget_ms))
         {
-            Timing::Add(Timing::DENSE_REINTEGRATE, Timing::MsSince(tStart));
-            ++mStats.reintegrated;
-            --budget;
+            budget = 0;
+            continue;
         }
-        if (mMap.set_active(id, true))
-            --budget;
+        bool worked = false;
+        {
+            std::lock_guard<std::mutex> lockMap(mMutexMap);
+            // Inactive keyframes take the new pose without touching the grid,
+            // so update first and activate second.
+            const Timing::TimePoint tStart = Timing::Now();
+            if (mMap.update_pose(id, s.Twc))
+            {
+                Timing::Add(Timing::DENSE_REINTEGRATE, Timing::MsSince(tStart));
+                ++mStats.reintegrated;
+                --budget;
+                worked = true;
+            }
+            if (mMap.set_active(id, true))
+            {
+                --budget;
+                worked = true;
+            }
+        }
+        if (worked)
+            std::this_thread::yield();
     }
 }
 

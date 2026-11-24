@@ -168,8 +168,9 @@ void DenseMap::apply_scan(const DepthFrame& f, const Pose& Tws, int sign)
     for (int c = 0; c < f.width; ++c)
         xn[static_cast<std::size_t>(c)] = (static_cast<float>(f.offset + c * f.stride) - f.K.cx) / f.K.fx;
 
-    if (sign > 0)
-        voxels_.reserve(voxels_.size() + f.valid / 4);
+    // No reserve() here: asking for "current size + a little" makes the
+    // table rehash to exactly that size on every scan, which costs time
+    // proportional to the whole map. Left alone it grows geometrically.
 
     for (int r = 0; r < f.height; ++r)
     {
