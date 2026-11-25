@@ -27,6 +27,7 @@
 #include <chrono>
 #include <cmath>
 #include <iostream>
+#include <opencv2/imgproc.hpp>
 #include <sstream>
 #include <thread>
 #include <vector>
@@ -34,6 +35,7 @@
 #include "Atlas.h"
 #include "KeyFrame.h"
 #include "Map.h"
+#include "StereoDepth.h"
 #include "Timing.h"
 #include "Verbose.h"
 
@@ -49,6 +51,42 @@ constexpr double kGiveUpAfterS = 1.0;
 // it is small; anything larger means the two poses straddle a map reset.
 constexpr float kMaxCompensationTransM = 1.0f;
 constexpr float kMaxCompensationRotRad = 0.5f;
+
+// New depth is integrated for this long per cycle before the thread goes
+// back to claim images for the keyframes made meanwhile: the image buffer
+// only holds a couple of seconds, and a stereo match can be slow.
+constexpr double kIntegrateBudgetMs = 250.0;
+
+// DenseMapping.sensorN.depthSource: "image" (default) or "stereo".
+// Returns false on anything else.
+bool readDepthSource(const cv::FileStorage& fs, const std::string& key, bool& stereo)
+{
+    cv::FileNode node = fs[key];
+    if (node.empty())
+        return true;
+    const std::string value = node.isString() ? node.string() : std::string();
+    if (value == "stereo")
+        stereo = true;
+    else if (value == "image")
+        stereo = false;
+    else
+    {
+        std::cerr << "[Dense] " << key << " must be \"image\" or \"stereo\". Using \"image\"." << std::endl;
+        return false;
+    }
+    return true;
+}
+
+// A stereo-source sensor needs its baseline to turn disparity into depth.
+void checkStereoSource(DenseMapping::Sensor& s, int number)
+{
+    if (s.stereo_source && !(s.baseline_m > 0.0f))
+    {
+        std::cerr << "[Dense] Sensor " << number << " has depthSource \"stereo\" but no baseline (DenseMapping.sensor"
+                  << number << ".baseline). Using \"image\"." << std::endl;
+        s.stereo_source = false;
+    }
+}
 
 template <typename T>
 void readOptional(const cv::FileStorage& fs, const std::string& key, T& value)
@@ -172,6 +210,21 @@ bool DenseMapping::LoadConfig(const std::string& strSettingsFile, dense_mapping:
     cfg.poll_period_ms = std::max(1, cfg.poll_period_ms);
     cfg.max_reintegrations_per_cycle = std::max(1, cfg.max_reintegrations_per_cycle);
     cfg.reintegrate_budget_ms = std::max(1, cfg.reintegrate_budget_ms);
+    {
+        int paths = cfg.stereo_eight_paths ? 8 : 5;
+        readOptional(fs, "DenseMapping.stereo.paths", paths);
+        cfg.stereo_eight_paths = paths >= 8;
+        readOptional(fs, "DenseMapping.stereo.censusSlack", cfg.stereo_census_slack);
+        cfg.stereo_census_slack = std::min(255, std::max(0, cfg.stereo_census_slack));
+        int refine = cfg.stereo_refine ? 1 : 0;
+        readOptional(fs, "DenseMapping.stereo.refine", refine);
+        cfg.stereo_refine = refine != 0;
+        readOptional(fs, "DenseMapping.stereo.backlog", cfg.stereo_backlog);
+        int rgb = 0; // the same key tells tracking the channel order of the images it is given
+        readOptional(fs, "Camera.RGB", rgb);
+        cfg.stereo_rgb_order = rgb != 0;
+        cfg.stereo_backlog = std::max(1, cfg.stereo_backlog);
+    }
 
     // ---- Sensor 1: the camera SLAM tracks ----
     // Intrinsics: "Camera1.*" in File.version 1.0 settings, "Camera.*" in
@@ -205,6 +258,8 @@ bool DenseMapping::LoadConfig(const std::string& strSettingsFile, dense_mapping:
             primary.baseline_m = bf / primary.K.fx;
         readOptional(fs, "DenseMapping.sensor1.baseline", primary.baseline_m);
     }
+    readDepthSource(fs, "DenseMapping.sensor1.depthSource", primary.stereo_source);
+    checkStereoSource(primary, 1);
     sensors.push_back(primary);
 
     // ---- Sensors 2..N: further depth cameras rigidly mounted to sensor 1 ----
@@ -229,6 +284,8 @@ bool DenseMapping::LoadConfig(const std::string& strSettingsFile, dense_mapping:
         // accept the nearest image within half a 15 Hz frame by default.
         s.sync_tolerance_s = 0.035;
         readOptional(fs, prefix + "syncTolerance", s.sync_tolerance_s);
+        readDepthSource(fs, prefix + "depthSource", s.stereo_source);
+        checkStereoSource(s, i);
 
         if (!readTransform(fs, prefix + "T_c1_s", s.T_c1_s) || s.K.fx <= 0.0f || s.K.fy <= 0.0f
             || s.max_depth_m <= s.min_depth_m)
@@ -247,7 +304,7 @@ bool DenseMapping::LoadConfig(const std::string& strSettingsFile, dense_mapping:
 DenseMapping::DenseMapping(Atlas* pAtlas, const dense_mapping::DenseConfig& cfg, const std::vector<Sensor>& sensors)
     : mpAtlas(pAtlas), mCfg(cfg),
       mvSensors(sensors.begin(), sensors.begin() + std::min<std::size_t>(sensors.size(), kMaxSensors)),
-      mvStreams(mvSensors.size()), mMap(cfg)
+      mvStreams(mvSensors.size()), mMap(cfg), mvMatchers(mvSensors.size())
 {
     if (Verbose::on)
     {
@@ -261,7 +318,8 @@ DenseMapping::DenseMapping(Atlas* pAtlas, const dense_mapping::DenseConfig& cfg,
             const Sensor& s = mvSensors[i];
             const Eigen::Vector3f t = s.T_c1_s.translation();
             std::cout << "[Dense]   sensor " << (i + 1) << ": depth " << s.min_depth_m << "-" << s.max_depth_m
-                      << " m, baseline " << s.baseline_m << " m, sync tolerance " << s.sync_tolerance_s
+                      << " m" << (s.stereo_source ? " matched here from stereo pairs" : " from depth images")
+                      << ", baseline " << s.baseline_m << " m, sync tolerance " << s.sync_tolerance_s
                       << " s, offset from SLAM camera [" << t.x() << " " << t.y() << " " << t.z() << "] m"
                       << std::endl;
         }
@@ -271,6 +329,7 @@ DenseMapping::DenseMapping(Atlas* pAtlas, const dense_mapping::DenseConfig& cfg,
 
 DenseMapping::~DenseMapping()
 { RequestFinish(); }
+
 
 int DenseMapping::GetNumSensors() const
 { return static_cast<int>(mvSensors.size()); }
@@ -287,6 +346,8 @@ void DenseMapping::PushDepth(const cv::Mat& depth, double timestamp, int sensor)
     if (depth.empty() || sensor < 0 || sensor >= GetNumSensors())
         return;
     const Sensor& s = mvSensors[static_cast<std::size_t>(sensor)];
+    if (s.stereo_source)
+        return; // this sensor's depth is matched here; a depth image for it is not wanted
 
     TimedDepth td;
     td.t = timestamp;
@@ -315,6 +376,91 @@ void DenseMapping::PushDepth(const cv::Mat& depth, double timestamp, int sensor)
     stream.buffer.push_back(std::move(td));
     while (stream.buffer.size() > static_cast<std::size_t>(mCfg.depth_buffer_frames))
         stream.buffer.pop_front();
+}
+
+bool DenseMapping::UsesStereo(int sensor) const
+{ return sensor >= 0 && sensor < GetNumSensors() && mvSensors[static_cast<std::size_t>(sensor)].stereo_source; }
+
+void DenseMapping::PushStereo(const cv::Mat& left, const cv::Mat& right, double timestamp, int sensor)
+{
+    if (!UsesStereo(sensor) || left.empty() || right.empty())
+        return;
+    const cv::Mat* images[2] = {&left, &right};
+    TimedDepth td;
+    td.t = timestamp;
+    td.pair.width = left.cols;
+    td.pair.height = left.rows;
+    std::vector<std::uint8_t>* out[2] = {&td.pair.left, &td.pair.right};
+    bool usable = left.size() == right.size() && left.cols >= 16 && left.rows >= 16;
+    for (int i = 0; i < 2 && usable; ++i)
+    {
+        cv::Mat grey;
+        if (images[i]->type() == CV_8UC1)
+            grey = *images[i];
+        else if (images[i]->type() == CV_8UC3)
+            cv::cvtColor(*images[i], grey, mCfg.stereo_rgb_order ? cv::COLOR_RGB2GRAY : cv::COLOR_BGR2GRAY);
+        else if (images[i]->type() == CV_8UC4)
+            cv::cvtColor(*images[i], grey, mCfg.stereo_rgb_order ? cv::COLOR_RGBA2GRAY : cv::COLOR_BGRA2GRAY);
+        else
+            usable = false;
+        if (usable)
+        {
+            out[i]->resize(static_cast<std::size_t>(grey.cols) * grey.rows);
+            for (int r = 0; r < grey.rows; ++r)
+                std::copy(grey.ptr<std::uint8_t>(r), grey.ptr<std::uint8_t>(r) + grey.cols,
+                          out[i]->data() + static_cast<std::size_t>(r) * grey.cols);
+        }
+    }
+    if (!usable)
+    {
+        static bool warned = false;
+        if (!warned)
+        {
+            warned = true;
+            std::cerr << "[Dense] Unusable stereo pair (need two 8-bit grey, BGR or BGRA images of the same size). "
+                      << "Pair ignored." << std::endl;
+        }
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(mMutexDepth);
+    DepthStream& stream = mvStreams[static_cast<std::size_t>(sensor)];
+    ++stream.received;
+    stream.newest = std::max(stream.newest, timestamp);
+    stream.buffer.push_back(std::move(td));
+    while (stream.buffer.size() > static_cast<std::size_t>(mCfg.depth_buffer_frames))
+        stream.buffer.pop_front();
+}
+
+void DenseMapping::MatchStereo(Pending& p)
+{
+    const Sensor& s = mvSensors[static_cast<std::size_t>(p.sensor)];
+    std::unique_ptr<dense_mapping::StereoMatcher>& matcher = mvMatchers[static_cast<std::size_t>(p.sensor)];
+    if (!matcher || matcher->width() != p.pair.width || matcher->height() != p.pair.height)
+    {
+        dense_mapping::StereoConfig cfg;
+        cfg.eight_paths = mCfg.stereo_eight_paths;
+        cfg.census_slack = mCfg.stereo_census_slack;
+        cfg.refine = mCfg.stereo_refine;
+        matcher.reset(new dense_mapping::StereoMatcher(p.pair.width, p.pair.height, s.K.fx * s.baseline_m,
+                                                       s.min_depth_m, s.max_depth_m, cfg));
+        if (Verbose::on)
+            std::cout << "[Dense]   sensor " << (p.sensor + 1) << ": stereo matcher " << p.pair.width << "x"
+                      << p.pair.height << ", " << matcher->levels() << " disparity levels, "
+                      << (cfg.eight_paths ? 8 : 5) << " paths" << (cfg.refine ? ", TV-L1 refined" : "") << std::endl;
+    }
+    const Timing::TimePoint tStart = Timing::Now();
+    const std::vector<float>& depth = matcher->depth(p.pair.left.data(), p.pair.right.data());
+    Timing::Add(Timing::DENSE_STEREO, Timing::MsSince(tStart));
+
+    dense_mapping::DepthFrame frame = dense_mapping::decimate_depth_f32(
+        depth.data(), p.pair.width, p.pair.height, static_cast<std::size_t>(p.pair.width) * sizeof(float), s.K,
+        mCfg.decimation, s.min_depth_m, s.max_depth_m);
+    frame.sensor = p.frame.sensor;
+    frame.T_cam_sensor = p.frame.T_cam_sensor;
+    frame.fb = p.frame.fb;
+    p.frame = std::move(frame);
+    p.pair = StereoPair();
 }
 
 void DenseMapping::PushFramePose(double timestamp, const Sophus::SE3f& Tcw)
@@ -358,13 +504,17 @@ void DenseMapping::Run()
             }
         }
 
-        std::this_thread::sleep_for(std::chrono::milliseconds(mCfg.poll_period_ms));
+        // With depth still waiting to be integrated, go straight round again.
+        if (mPending.empty())
+            std::this_thread::sleep_for(std::chrono::milliseconds(mCfg.poll_period_ms));
     }
 }
 
-DenseMapping::Pairing DenseMapping::PairDepth(int sensor, double tKeyFrame, dense_mapping::DepthFrame& frame,
-                                              bool& compensated, bool& uncompensated)
+DenseMapping::Pairing DenseMapping::PairDepth(int sensor, double tKeyFrame, Pending& p)
 {
+    dense_mapping::DepthFrame& frame = p.frame;
+    bool& compensated = p.compensated;
+    bool& uncompensated = p.uncompensated;
     compensated = uncompensated = false;
     const Sensor& s = mvSensors[static_cast<std::size_t>(sensor)];
 
@@ -412,6 +562,7 @@ DenseMapping::Pairing DenseMapping::PairDepth(int sensor, double tKeyFrame, dens
     }
 
     frame = std::move(best->frame);
+    p.pair = std::move(best->pair); // matched into `frame` later, outside this lock
     stream.buffer.erase(best);
     frame.sensor = sensor;
     frame.T_cam_sensor = T_kf_cam * s.T_c1_s;
@@ -483,17 +634,14 @@ void DenseMapping::Step()
         it = seen.count(it->first) ? std::next(it) : mResolved.erase(it);
 
     // ---- 3a. Claim a depth image for every (keyframe, sensor) still open ----
-    // Cheap (the images were decimated on arrival), and done for all of them
-    // before any integration: the depth buffer only holds a couple of
-    // seconds, so an image must not wait in it behind the slow work below.
-    struct Pending {
-        std::uint64_t id;
-        int sensor;
-        dense_mapping::DepthFrame frame;
-        bool compensated;
-        bool uncompensated;
-    };
-    std::vector<Pending> pending;
+    // Cheap (depth images were decimated on arrival, stereo pairs are only
+    // moved), and done for all of them before any integration: the buffer
+    // only holds a couple of seconds, so an image must not wait in it
+    // behind the slow work below.
+    std::vector<Pending>& pending = mPending;
+    pending.erase(std::remove_if(pending.begin(), pending.end(),
+                                 [&seen](const Pending& p) { return !seen.count(p.id); }),
+                  pending.end()); // carried over, and the keyframe has since been culled
     std::array<std::uint64_t, kMaxSensors> gaveUp{};
     const int numSensors = GetNumSensors();
     const std::uint8_t allResolved = static_cast<std::uint8_t>((1u << numSensors) - 1u);
@@ -512,7 +660,7 @@ void DenseMapping::Step()
             Pending p;
             p.id = kv.first;
             p.sensor = sensor;
-            const Pairing pairing = PairDepth(sensor, kv.second.t, p.frame, p.compensated, p.uncompensated);
+            const Pairing pairing = PairDepth(sensor, kv.second.t, p);
             if (pairing == Pairing::Wait)
                 continue;
             resolved |= bit;
@@ -526,6 +674,22 @@ void DenseMapping::Step()
     std::sort(pending.begin(), pending.end(), [](const Pending& a, const Pending& b) {
         return a.id != b.id ? a.id < b.id : a.sensor < b.sensor;
     });
+    // A matcher that cannot keep up: give up on the oldest images waiting.
+    if (pending.size() > static_cast<std::size_t>(mCfg.stereo_backlog))
+    {
+        const std::size_t excess = pending.size() - static_cast<std::size_t>(mCfg.stereo_backlog);
+        for (std::size_t i = 0; i < excess; ++i)
+            ++gaveUp[static_cast<std::size_t>(pending[i].sensor)];
+        pending.erase(pending.begin(), pending.begin() + static_cast<std::ptrdiff_t>(excess));
+        static bool warned = false;
+        if (!warned)
+        {
+            warned = true;
+            std::cerr << "[Dense] WARNING: depth is arriving faster than it can be integrated; the oldest keyframes "
+                      << "waiting are being skipped (counted as no_depth). With depthSource \"stereo\" on the CPU "
+                      << "this is expected at full resolution." << std::endl;
+        }
+    }
     {
         std::lock_guard<std::mutex> lockMap(mMutexMap);
         for (int sensor = 0; sensor < numSensors; ++sensor)
@@ -536,10 +700,19 @@ void DenseMapping::Step()
     }
 
     // ---- 3b. Integrate them ----
-    for (Pending& p: pending)
+    // For kIntegrateBudgetMs at most (and at least one); the rest wait in
+    // mPending for the next cycle, which first claims images again.
+    const Timing::TimePoint tIntegrate = Timing::Now();
+    std::size_t done = 0;
+    for (; done < pending.size(); ++done)
     {
         if (mbFinishRequested)
             return;
+        if (done > 0 && Timing::MsSince(tIntegrate) > kIntegrateBudgetMs)
+            break;
+        Pending& p = pending[done];
+        if (!p.pair.left.empty())
+            MatchStereo(p); // slow, and outside every lock
         {
             std::lock_guard<std::mutex> lockMap(mMutexMap);
             const Seen& s = seen[p.id];
@@ -557,6 +730,7 @@ void DenseMapping::Step()
         }
         LetReadersIn();
     }
+    pending.erase(pending.begin(), pending.begin() + static_cast<std::ptrdiff_t>(done));
 
     // ---- 4. Existing keyframes: follow map membership and pose changes ----
     // Bounded per cycle, by count and by time, so that a loop closure, which
@@ -681,8 +855,15 @@ std::string DenseMapping::StatusLine()
     }
     for (std::size_t i = 1; i < n; ++i)
         if (s.atlas_keyframes > 5 && s.sensor_depth_frames[i] == 0)
-            os << "\n[Dense] WARNING: sensor " << (i + 1) << " has delivered no depth image: check that camera/depth"
-               << (i + 1) << " is remapped to its depth topic.";
+        {
+            if (mvSensors[i].stereo_source)
+                os << "\n[Dense] WARNING: sensor " << (i + 1) << " has delivered no stereo pair: check that camera/left"
+                   << (i + 1) << " and camera/right" << (i + 1) << " are remapped to its image topics.";
+            else
+                os << "\n[Dense] WARNING: sensor " << (i + 1)
+                   << " has delivered no depth image: check that camera/depth" << (i + 1)
+                   << " is remapped to its depth topic.";
+        }
     return os.str();
 }
 

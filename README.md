@@ -84,6 +84,8 @@ Examples/ROS2/orbslam3_ros2_publish_budget.patch     point budget for the publis
 Examples/ROS2/orbslam3_ros2_publish_duty.patch       raises the publishing share to 25%
 Examples/ROS2/orbslam3_ros2_publish_timing.patch     logs where publishing time goes
 Examples/ROS2/orbslam3_ros2_release_build.patch      builds the node optimised by default
+Examples/ROS2/orbslam3_ros2_stereo_source.patch      image pairs for sensors whose depth is matched in-process
+include/StereoDepth.h, src/StereoDepth.cc           depth from a rectified stereo pair (SGM + TV-L1)
 Vocabulary/train_vocab.cc           offline DBoW2 vocabulary training
 Tests/                              unit tests (GoogleTest) and Python parity dump
 Examples/ROS2/...                   stereo ROS 2 node
@@ -332,6 +334,35 @@ subscribes to `camera/depthN` for it
 (`Examples/ROS2/orbslam3_ros2_fusion.patch`). With more than one sensor the
 `[Dense]` status shows per-sensor counts and how many images were placed with
 and without motion compensation.
+
+### Computing depth from the stereo pair
+
+Each sensor's depth can come from one of two places, chosen per sensor:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `DenseMapping.sensorN.depthSource` | `"image"` | `"image"`: depth images handed in with `PushDepth` (a depth camera's SDK, another node). `"stereo"`: matched inside the library from that sensor's rectified pair |
+| `DenseMapping.stereo.paths` | 5 | 5 or 8 cost-aggregation paths. 8 is better on weak texture and keeps the whole cost volume in memory |
+| `DenseMapping.stereo.censusSlack` | 0 | Grey levels a neighbour must be darker by to count in the census. 0 for a real camera, 3 for rendered (dithered) images |
+| `DenseMapping.stereo.refine` | 1 | Refine below a pixel with TV-L1 flow along the row, both ways, kept where the two agree |
+| `DenseMapping.stereo.backlog` | 64 | Keyframe pairs that may wait for the matcher; beyond this the oldest are skipped (counted as `no_depth`) |
+
+With `"stereo"`, sensor 1 needs no topic at all: `System::TrackStereo` hands the rectified pair it tracks on to
+the mapper. A further sensor's pair is given with `DenseMapping::PushStereo` (the ROS 2 node subscribes to
+`camera/left<n>` and `camera/right<n>` for it). The sensor needs a baseline (`Stereo.T_c1_c2` / `Camera.bf` for
+sensor 1, `DenseMapping.sensorN.baseline` otherwise), and the number of disparities searched follows from
+`minDepth`: `fx * baseline / minDepth`, so a larger `minDepth` is proportionally cheaper.
+
+Pairs are only copied on arrival. Matching happens on the dense mapping thread, and only for the pairs that end
+up belonging to a keyframe, so tracking never waits for it and most frames are never matched.
+
+The matcher (`include/StereoDepth.h`) is a port of the author's Rust/CUDA matcher: census, semi-global matching,
+uniqueness and left-right checks, speck removal, optional TV-L1 refinement. Its two heavy stages sit behind a
+`StereoBackend` interface. **Only the CPU backend exists so far**, and it is a reference, not a real-time path:
+on a desktop core a 960x600 pair with 148 disparity levels takes about 0.3 s unrefined and about 2.2 s refined,
+against roughly 12 ms for the same kernels in CUDA. Until a GPU backend is added, keep `depthSource: "image"`
+for live runs. The CPU backend gives bit-identical disparities to the CUDA kernels it was ported from, and with
+`paths: 8`, `censusSlack: 3`, `refine: 1` reproduces the depth recorded in the simulator's bags.
 
 ## Reproducing the thesis configurations
 

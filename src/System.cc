@@ -207,7 +207,7 @@ void Timing::PrintSummary()
 {
     static const char* const vNames[NUM_STAGES] =
         {"Front-End Tracking", "Keyframe Creation", "Mapping Thread", "Local BA", "LC Detection",
-         "Dense Integration", "Dense Re-integrate"};
+         "Dense Integration", "Dense Re-integrate", "Dense Stereo Match"};
 
     std::vector<double> vvSamples[NUM_STAGES];
     double wallSeconds = 0.0;
@@ -584,6 +584,11 @@ Sophus::SE3f System::TrackStereo(const cv::Mat &imLeft, const cv::Mat &imRight, 
             mpTracker->GrabImuData(vImuMeas[i_imu]);
 
     // std::cout << "start GrabImageStereo" << std::endl;
+    // Where the dense mapper computes sensor 1's depth itself, it needs the
+    // rectified pair. No-op (and no copy) otherwise.
+    if(mpDenseMapper && mpDenseMapper->UsesStereo(0))
+        mpDenseMapper->PushStereo(imLeftToFeed, imRightToFeed, timestamp, 0);
+
     Sophus::SE3f Tcw = mpTracker->GrabImageStereo(imLeftToFeed,imRightToFeed,timestamp,filename);
 
     // Frame poses let the dense mapper place a second depth camera's image

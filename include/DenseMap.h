@@ -97,6 +97,16 @@ struct DenseConfig {
     int poll_period_ms = 50;               // how often the Atlas is polled
     int max_reintegrations_per_cycle = 20; // bounds the work done after a loop closure
     int reintegrate_budget_ms = 100;       // ... and the time: re-integration stops for the cycle after this
+    // Stereo matcher, for sensors whose depth is computed here from a
+    // rectified pair (see StereoDepth.h for what each means).
+    bool stereo_eight_paths = false;
+    int stereo_census_slack = 0;
+    bool stereo_refine = true;
+    bool stereo_rgb_order = false; // colour pairs are RGB rather than BGR (Camera.RGB)
+    // Keyframe images that may wait for the matcher. Beyond this the
+    // oldest are given up on, so a matcher that cannot keep up costs
+    // coverage, not memory.
+    int stereo_backlog = 64;
     std::string save_path;                 // PLY written at shutdown; empty = do not save
 };
 

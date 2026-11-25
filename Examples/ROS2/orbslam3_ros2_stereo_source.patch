@@ -1,0 +1,99 @@
+--- a/src/stereo/stereo-slam-node.cpp
++++ b/src/stereo/stereo-slam-node.cpp
+@@ -124,14 +124,43 @@
+         depth_cb_group_ = this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+         rclcpp::SubscriptionOptions depth_opts;
+         depth_opts.callback_group = depth_cb_group_;
+-        depth_sub_ = this->create_subscription<ImageMsg>(
+-            "camera/depth", rclcpp::QoS(10),
+-            [this](const ImageMsg::ConstSharedPtr msg) { GrabDepth(msg, 0); }, depth_opts);
++        if (dense_mapper_->UsesStereo(0))
++        {
++            // The library takes the pair straight from TrackStereo: nothing to subscribe to.
++            RCLCPP_INFO(this->get_logger(), "Dense mapping: sensor 1 depth is matched in-process from the SLAM pair");
++        }
++        else
++        {
++            depth_sub_ = this->create_subscription<ImageMsg>(
++                "camera/depth", rclcpp::QoS(10),
++                [this](const ImageMsg::ConstSharedPtr msg) { GrabDepth(msg, 0); }, depth_opts);
++        }
+ 
+         // Additional depth cameras (DenseMapping.numSensors > 1 in the settings file).
+         // Sensor n publishes on camera/depth<n>; remap it to the real topic.
+         for (int sensor = 1; sensor < dense_mapper_->GetNumSensors(); ++sensor)
+         {
++            if (dense_mapper_->UsesStereo(sensor))
++            {
++                // Sensor n's rectified pair on camera/left<n> and camera/right<n>; remap them to the real topics.
++                const std::string n = std::to_string(sensor + 1);
++                rclcpp::SubscriptionOptions pair_opts;
++                pair_opts.callback_group = depth_cb_group_;
++                auto left = std::make_shared<message_filters::Subscriber<ImageMsg>>(
++                    this, "camera/left" + n, rmw_qos_profile_default, pair_opts);
++                auto right = std::make_shared<message_filters::Subscriber<ImageMsg>>(
++                    this, "camera/right" + n, rmw_qos_profile_default, pair_opts);
++                auto sync = std::make_shared<message_filters::Synchronizer<approximate_sync_policy>>(
++                    approximate_sync_policy(10), *left, *right);
++                sync->registerCallback(std::bind(&StereoSlamNode::GrabPair, this, std::placeholders::_1,
++                                                 std::placeholders::_2, sensor));
++                pair_subs_.push_back(left);
++                pair_subs_.push_back(right);
++                pair_syncs_.push_back(sync);
++                RCLCPP_INFO(this->get_logger(), "Dense mapping: sensor %d depth is matched in-process from camera/left%s + camera/right%s",
++                            sensor + 1, n.c_str(), n.c_str());
++                continue;
++            }
+             const std::string topic = "camera/depth" + std::to_string(sensor + 1);
+             extra_depth_subs_.push_back(this->create_subscription<ImageMsg>(
+                 topic, rclcpp::QoS(10), [this, sensor](const ImageMsg::ConstSharedPtr msg) { GrabDepth(msg, sensor); },
+@@ -268,6 +297,28 @@
+ // ---------------------------------------------------------------------------
+ // Dense mapping: depth intake and cloud publishing
+ // ---------------------------------------------------------------------------
++void StereoSlamNode::GrabPair(const ImageMsg::ConstSharedPtr& msgLeft, const ImageMsg::ConstSharedPtr& msgRight,
++                              int sensor)
++{
++    if (!dense_mapper_)
++    {
++        return;
++    }
++    cv_bridge::CvImageConstPtr left, right;
++    try
++    {
++        // Grey, whatever the colour order on the wire. The pair must already be rectified.
++        left = cv_bridge::toCvShare(msgLeft, "mono8");
++        right = cv_bridge::toCvShare(msgRight, "mono8");
++    }
++    catch (cv_bridge::Exception& e)
++    {
++        RCLCPP_ERROR(this->get_logger(), "cv_bridge pair exception: %s", e.what());
++        return;
++    }
++    dense_mapper_->PushStereo(left->image, right->image, Utility::StampToSec(msgLeft->header.stamp), sensor);
++}
++
+ void StereoSlamNode::GrabDepth(const ImageMsg::ConstSharedPtr msgDepth, int sensor)
+ {
+     if (!dense_mapper_)
+--- a/src/stereo/stereo-slam-node.hpp
++++ b/src/stereo/stereo-slam-node.hpp
+@@ -52,6 +52,8 @@
+ 
+     // ---- Dense mapping (only wired up when DenseMapping.enabled is 1 in the settings file) ----
+     void GrabDepth(const ImageMsg::ConstSharedPtr msgDepth, int sensor);
++    // A further camera's rectified pair, for a sensor whose depth the mapper matches itself.
++    void GrabPair(const ImageMsg::ConstSharedPtr& msgLeft, const ImageMsg::ConstSharedPtr& msgRight, int sensor);
+     void DenseCloudTimerCallback();
+ 
+     // ---- Service callbacks ----
+@@ -139,6 +141,9 @@
+     rclcpp::Subscription<ImageMsg>::SharedPtr depth_sub_;
+     // Further depth cameras fused into the same map: camera/depth2, camera/depth3, ...
+     std::vector<rclcpp::Subscription<ImageMsg>::SharedPtr> extra_depth_subs_;
++    // Sensors with DenseMapping.sensorN.depthSource "stereo": camera/left<n> + camera/right<n>.
++    std::vector<std::shared_ptr<message_filters::Subscriber<ImageMsg>>> pair_subs_;
++    std::vector<std::shared_ptr<message_filters::Synchronizer<approximate_sync_policy>>> pair_syncs_;
+     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr dense_cloud_pub_;
+     rclcpp::CallbackGroup::SharedPtr depth_cb_group_;
+     rclcpp::CallbackGroup::SharedPtr dense_cb_group_;

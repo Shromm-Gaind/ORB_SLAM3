@@ -178,6 +178,14 @@ target_include_directories(test_SpatialDescriptorMatcher PRIVATE ${HYBRID_MODULE
 target_link_libraries(test_SpatialDescriptorMatcher PRIVATE ${HYBRID_GTEST_LIBS})
 add_test(NAME SpatialDescriptorMatcher COMMAND test_SpatialDescriptorMatcher)
 
+# ---- Stereo matcher tests (standard library only)
+add_executable(test_StereoDepth
+    test_StereoDepth.cc
+    ${HYBRID_MODULE_DIR}/src/StereoDepth.cc)
+target_include_directories(test_StereoDepth PRIVATE ${HYBRID_MODULE_DIR}/include)
+target_link_libraries(test_StereoDepth PRIVATE ${HYBRID_GTEST_LIBS})
+add_test(NAME StereoDepth COMMAND test_StereoDepth)
+
 # ---- DenseMap tests (need Eigen only; no ORB-SLAM3, OpenCV or Pangolin)
 find_package(Eigen3 QUIET)
 if(Eigen3_FOUND)

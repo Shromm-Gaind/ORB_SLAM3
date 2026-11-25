@@ -23,7 +23,10 @@
 // Dense mapping thread: the glue between ORB-SLAM3 and dense_mapping::DenseMap.
 //
 // It never touches Tracking, LocalMapping or LoopClosing. The caller hands
-// it depth images with PushDepth(); the thread polls the Atlas, pairs each
+// it depth images with PushDepth(), or, for a sensor whose depthSource is
+// "stereo", rectified image pairs with PushStereo(), which it matches into
+// depth itself (StereoDepth.h) for the frames that become keyframes only.
+// The thread polls the Atlas, pairs each
 // new keyframe with the depth image of the same timestamp, and keeps the
 // dense map in step with the keyframes' current poses:
 //
@@ -51,6 +54,7 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <opencv2/core/core.hpp>
 #include <sophus/se3.hpp>
@@ -62,6 +66,10 @@
 #include "DenseMap.h"
 #include "OccupancyGrid.h"
 #include "PoseBuffer.h"
+
+namespace dense_mapping {
+class StereoMatcher;
+}
 
 namespace ORB_SLAM3 {
 
@@ -81,6 +89,10 @@ public:
         float max_depth_m = 8.0f;
         float baseline_m = 0.0f;     // stereo baseline; 0 = unknown (no range weighting)
         double sync_tolerance_s = 0.005; // max |t_depth - t_keyframe|
+        // Where this sensor's depth comes from: false = depth images handed
+        // in with PushDepth (a depth camera's SDK, another node); true =
+        // matched here from the rectified pairs handed in with PushStereo.
+        bool stereo_source = false;
     };
 
     struct Stats {
@@ -126,6 +138,17 @@ public:
     // thread.
     void PushDepth(const cv::Mat& depth, double timestamp, int sensor = 0);
 
+    // Whether the given sensor's depth is matched here (depthSource "stereo").
+    bool UsesStereo(int sensor) const;
+
+    // Hand over a rectified pair from a sensor whose depthSource is
+    // "stereo" (ignored for any other). Grey or colour, 8 bits a channel,
+    // both the same size, rows aligned. System::TrackStereo does this for
+    // sensor 0. Cheap: converts to grey, copies and returns; the matching
+    // happens on the dense mapping thread, and only for the pairs that
+    // end up belonging to a keyframe. Safe to call from any thread.
+    void PushStereo(const cv::Mat& left, const cv::Mat& right, double timestamp, int sensor = 0);
+
     // Pose of a successfully tracked frame. Called by System after every
     // TrackStereo / TrackRGBD; used only to move a second sensor's image
     // from its own exposure time to the keyframe's.
@@ -169,9 +192,15 @@ private:
     void Run();
     void Step();
 
+    // A rectified pair awaiting the matcher, as 8-bit grey.
+    struct StereoPair {
+        int width = 0, height = 0;
+        std::vector<std::uint8_t> left, right;
+    };
     struct TimedDepth {
         double t = 0.0;
-        dense_mapping::DepthFrame frame;
+        dense_mapping::DepthFrame frame; // depthSource "image"
+        StereoPair pair;                 // depthSource "stereo"
     };
     // Recent depth frames of one sensor, awaiting their keyframe.
     struct DepthStream {
@@ -182,8 +211,19 @@ private:
 
     // What Step() should do about one (keyframe, sensor) pair this cycle.
     enum class Pairing { Wait, GiveUp, Ready };
-    Pairing PairDepth(int sensor, double tKeyFrame, dense_mapping::DepthFrame& frame, bool& compensated,
-                      bool& uncompensated);
+    // A (keyframe, sensor) pair's claimed depth, waiting to be integrated.
+    // Holds either the depth frame or the stereo pair to match it from.
+    struct Pending {
+        std::uint64_t id = 0;
+        int sensor = 0;
+        dense_mapping::DepthFrame frame;
+        StereoPair pair;
+        bool compensated = false;
+        bool uncompensated = false;
+    };
+    Pairing PairDepth(int sensor, double tKeyFrame, Pending& p);
+    // Turn p.pair into p.frame. Dense mapping thread only.
+    void MatchStereo(Pending& p);
 
     Atlas* mpAtlas;
     const dense_mapping::DenseConfig mCfg;
@@ -206,6 +246,12 @@ private:
     // Per keyframe, one bit per sensor: set once that sensor's depth has
     // been integrated or given up on.
     std::unordered_map<std::uint64_t, std::uint8_t> mResolved;
+    // Claimed and not yet integrated, oldest keyframe first. Carried from
+    // one cycle to the next when a cycle's time runs out. Thread-private.
+    std::vector<Pending> mPending;
+    // One matcher per stereo-source sensor, made on its first pair.
+    // Thread-private.
+    std::vector<std::unique_ptr<dense_mapping::StereoMatcher>> mvMatchers;
     Stats mStats;
 
     std::atomic<bool> mbFinishRequested{false};

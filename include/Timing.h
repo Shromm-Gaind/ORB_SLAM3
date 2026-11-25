@@ -61,7 +61,8 @@
              LC_DETECTION = 4,
              DENSE_INTEGRATE = 5,
              DENSE_REINTEGRATE = 6,
-             NUM_STAGES = 7
+             DENSE_STEREO = 7, // matching one stereo pair into a depth image
+             NUM_STAGES = 8
          };
  
          typedef std::chrono::steady_clock::time_point TimePoint;
