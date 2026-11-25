@@ -1,0 +1,156 @@
+%YAML:1.0
+# godot_auv_sim.yaml — annotated for the Shi-Tomasi detector swap.
+#
+# Only the ORBextractor block below differs in meaning from your original;
+# everything else is byte-identical to what you uploaded. Comments marked
+# [ST] explain how a parameter behaves under Shi-Tomasi detection.
+#
+# For the §9.2 step-3 A/B, run this file twice changing ONLY
+# ORBextractor.useShiTomasi (1 vs 0). Every other value must stay fixed or
+# the comparison measures two things at once.
+
+File.version: "1.0"
+Camera.type: "PinHole"
+
+Camera1.fx: 379.35
+Camera1.fy: 379.35
+Camera1.cx: 640.0
+Camera1.cy: 360.0
+
+Camera1.k1: 0.0
+Camera1.k2: 0.0
+Camera1.p1: 0.0
+Camera1.p2: 0.0
+
+Camera2.fx: 379.35
+Camera2.fy: 379.35
+Camera2.cx: 640.0
+Camera2.cy: 360.0
+
+Camera2.k1: 0.0
+Camera2.k2: 0.0
+Camera2.p1: 0.0
+Camera2.p2: 0.0
+
+Camera.width: 1280
+Camera.height: 720
+
+Camera.fps: 20
+
+Camera.RGB: 1
+
+Stereo.ThDepth: 40.0
+Stereo.T_c1_c2: !!opencv-matrix
+  rows: 4
+  cols: 4
+  dt: f
+  data: [1.0, 0.0, 0.0, -0.10,
+         0.0, 1.0, 0.0, 0.0,
+         0.0, 0.0, 1.0, 0.0,
+         0.0, 0.0, 0.0, 1.0]
+
+IMU.T_b_c1: !!opencv-matrix
+  rows: 4
+  cols: 4
+  dt: f
+  data: [0.0, 0.0, -1.0, -0.19,
+         -1.0, 0.0, 0.0, 0.05,
+         0.0, -1.0, 0.0, 0.0,
+         0.0, 0.0, 0.0, 1.0]
+
+
+IMU.NoiseGyro: 1.0e-3
+IMU.NoiseAcc: 1.0e-2
+IMU.GyroWalk: 1.0e-4
+IMU.AccWalk: 1.0e-3
+IMU.Frequency: 200.0
+
+# VERBOSITY LEVEL
+System.Verbose: 1
+# pangolin viewer
+System.Viewer: 1
+
+# Feature extraction
+# [ST] ACTIVE. Total detection budget across all pyramid levels, split
+# geometrically per level by mnFeaturesPerLevel (unchanged from stock).
+# At 2000 with nLevels 8 that allocates ~436 at L0 down to ~125 at L7.
+# Distinct from the hybrid frontend's N_target active-track count (§8,
+# 1000)! That parameter does not exist yet, it arrives with the
+# Tracking.cc integration. 2000 is a reasonable extractor budget for
+# 1280x720;
+ORBextractor.nFeatures: 2000
+
+# [ST] ACTIVE and load-bearing. Must be 1.2. This is s_p in §4.5.2, and
+# it sets both the descriptor pyramid and kp.size = 31 * 1.2^l, which
+# PredictScale, r_TLM(l) and the BA information matrix all assume.
+ORBextractor.scaleFactor: 1.2
+
+# [ST] ACTIVE and load-bearing. 8 levels gives the 1.2^7 = 3.58x standoff
+# window measured in §12.6. Reducing this narrows the range of revisit
+# distances at which a landmark can still be matched.
+ORBextractor.nLevels: 8
+
+# [ST] IGNORED under Shi-Tomasi. Selection is by rank (per-level target +
+# quadtree on lambda2), so there is no threshold to tune, §12.4 measured
+# lambda2 RISING with level, which is why the adaptive-threshold approach
+# was dropped. Left in place because the FAST fallback path still reads
+# them, and because they must stay identical across the A/B.
+ORBextractor.iniThFAST: 2
+ORBextractor.minThFAST: 2
+
+loopClosing: 0
+LoopClosing.bruteForce: 0
+
+# [ST] THE DETECTOR SWITCH.
+#   1 = Shi-Tomasi (hybrid frontend)
+#   0 = FAST (stock ORB-SLAM3)
+ORBextractor.useShiTomasi: 0
+
+Hybrid.kltMinEig: 1.0e-4      # KLT minEigThreshold; OpenCV default is 1.0e-4
+
+# Hybrid frontend (§8). Optional: absent keys fall back to HybridConfig defaults.
+Hybrid.shadowMode: 0          # run alongside stock tracking, log only FOR LOG ONLY
+Hybrid.takeover: 0 # takeover stock tracking, only frame-frame association
+
+# Step 1-3
+Hybrid.kltLevels: 3           # L
+Hybrid.kltWindow: 21          # |Omega|, square
+Hybrid.fbThreshold: 1.0       # theta_FB, px
+Hybrid.ransacPx: 3.0          # theta_RANSAC, Sampson px
+
+# Step 4
+Hybrid.maskRadius: 10         # r_mask
+Hybrid.minTrackAge: 3         # a_min
+Hybrid.localQualityScale: 0.3 # kappa
+
+# Step 5 (revised values, §12.1/§12.2)
+Hybrid.enableReid: 0           # master ablation switch
+Hybrid.dormantHorizon: 10     # Delta_dormant
+Hybrid.reidRadius: 10.0       # r_reid
+Hybrid.thetaBase: 63          # theta_base, /256
+Hybrid.thetaSlope: 1.2        # beta, bits/frame
+Hybrid.thetaCap: 86           # theta_cap, /256
+Hybrid.secondBestMargin: 0    # delta, 0 = gate off
+Hybrid.useRepresentative: 1
+Hybrid.multiscale: 1          # per-octave detection (0 = level-0-only ablation)
+Hybrid.minDeficitFraction: 0.0   # 0.10 amortises detection; 0 = every frame
+
+# Step 5b (§4.7) — TrackLocalMap replacement
+Hybrid.tlmRadius: 3.0          # r_TLM at octave 0, px; ×1.2^ℓ, ×th (§8: 2–4)
+Hybrid.tlmHamming: 50          # θ_TLM
+Hybrid.tlmMargin: 0            # δ for 5b, 0 = off
+Hybrid.tlmOctaveGate: 1        # |kp.octave − predicted| ≤ 1, as stock
+# §5.4 — dormant buffer stores death-time snapshot (0) or medoid (1, PoC)
+Hybrid.dormantStoreRepresentative: 0
+
+Viewer.KeyFrameSize: 0.05
+Viewer.KeyFrameLineWidth: 1.0
+Viewer.GraphLineWidth: 0.9
+Viewer.PointSize: 2.0
+Viewer.CameraSize: 0.08
+Viewer.CameraLineWidth: 3.0
+Viewer.ViewpointX: 0.0
+Viewer.ViewpointY: -0.7
+Viewer.ViewpointZ: -1.8
+Viewer.ViewpointF: 500.0
+Viewer.imageViewScale: 1.0

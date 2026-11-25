@@ -1,0 +1,212 @@
+%YAML:1.0
+# orbslam3_stereo_near.yaml — the rover-uplift simulator's stereo_near pair (terrain_stereo):
+# 50 mm baseline, pitched 20° down, a 2.2 mm lens on an AR0234 at 960 x 600, rectified.
+#
+# Only the ORBextractor block below differs in meaning from your original;
+# everything else is byte-identical to what you uploaded. Comments marked
+# [ST] explain how a parameter behaves under Shi-Tomasi detection.
+#
+# For the §9.2 step-3 A/B, run this file twice changing ONLY
+# ORBextractor.useShiTomasi (1 vs 0). Every other value must stay fixed or
+# the comparison measures two things at once.
+
+File.version: "1.0"
+Camera.type: "PinHole"
+
+Camera1.fx: 366.6667
+Camera1.fy: 366.6667
+Camera1.cx: 480.0
+Camera1.cy: 300.0
+
+Camera1.k1: 0.0
+Camera1.k2: 0.0
+Camera1.p1: 0.0
+Camera1.p2: 0.0
+
+Camera2.fx: 366.6667
+Camera2.fy: 366.6667
+Camera2.cx: 480.0
+Camera2.cy: 300.0
+
+Camera2.k1: 0.0
+Camera2.k2: 0.0
+Camera2.p1: 0.0
+Camera2.p2: 0.0
+
+Camera.width: 960
+Camera.height: 600
+
+Camera.fps: 15
+
+Camera.RGB: 1
+
+Stereo.ThDepth: 40.0
+Stereo.T_c1_c2: !!opencv-matrix
+  rows: 4
+  cols: 4
+  dt: f
+  data: [1.0, 0.0, 0.0, 0.05,
+         0.0, 1.0, 0.0, 0.0,
+         0.0, 0.0, 1.0, 0.0,
+         0.0, 0.0, 0.0, 1.0]
+
+# The left eye in the vehicle's body frame (x forward, y left, z up, at the body's origin)
+IMU.T_b_c1: !!opencv-matrix
+  rows: 4
+  cols: 4
+  dt: f
+  data: [0.0, -0.3420201, 0.9396926, 0.79,
+         -1.0, 0.0, 0.0, 0.025,
+         0.0, -0.9396926, -0.3420201, 0.25,
+         0.0, 0.0, 0.0, 1.0]
+
+
+IMU.NoiseGyro: 1.0e-3
+IMU.NoiseAcc: 1.0e-2
+IMU.GyroWalk: 1.0e-4
+IMU.AccWalk: 1.0e-3
+IMU.Frequency: 200.0
+
+# VERBOSITY LEVEL
+System.Verbose: 1
+# pangolin viewer
+System.Viewer: 1
+
+# Feature extraction
+# [ST] ACTIVE. Total detection budget across all pyramid levels, split
+# geometrically per level by mnFeaturesPerLevel (unchanged from stock).
+# At 2000 with nLevels 8 that allocates ~436 at L0 down to ~125 at L7.
+# Distinct from the hybrid frontend's N_target active-track count (§8,
+# 1000)! That parameter does not exist yet, it arrives with the
+# Tracking.cc integration. 2000 is a reasonable extractor budget for
+# 1280x720;
+ORBextractor.nFeatures: 2000
+
+# [ST] ACTIVE and load-bearing. Must be 1.2. This is s_p in §4.5.2, and
+# it sets both the descriptor pyramid and kp.size = 31 * 1.2^l, which
+# PredictScale, r_TLM(l) and the BA information matrix all assume.
+ORBextractor.scaleFactor: 1.2
+
+# [ST] ACTIVE and load-bearing. 8 levels gives the 1.2^7 = 3.58x standoff
+# window measured in §12.6. Reducing this narrows the range of revisit
+# distances at which a landmark can still be matched.
+ORBextractor.nLevels: 8
+
+# [ST] IGNORED under Shi-Tomasi. Selection is by rank (per-level target +
+# quadtree on lambda2), so there is no threshold to tune, §12.4 measured
+# lambda2 RISING with level, which is why the adaptive-threshold approach
+# was dropped. Left in place because the FAST fallback path still reads
+# them, and because they must stay identical across the A/B.
+ORBextractor.iniThFAST: 2
+ORBextractor.minThFAST: 2
+
+loopClosing: 0
+LoopClosing.bruteForce: 0
+
+# [ST] THE DETECTOR SWITCH.
+#   1 = Shi-Tomasi (hybrid frontend)
+#   0 = FAST (stock ORB-SLAM3)
+ORBextractor.useShiTomasi: 0
+
+Hybrid.kltMinEig: 1.0e-4      # KLT minEigThreshold; OpenCV default is 1.0e-4
+
+# Hybrid frontend (§8). Optional: absent keys fall back to HybridConfig defaults.
+Hybrid.shadowMode: 0          # run alongside stock tracking, log only FOR LOG ONLY
+Hybrid.takeover: 0 # takeover stock tracking, only frame-frame association
+
+# Step 1-3
+Hybrid.kltLevels: 3           # L
+Hybrid.kltWindow: 21          # |Omega|, square
+Hybrid.fbThreshold: 1.0       # theta_FB, px
+Hybrid.ransacPx: 3.0          # theta_RANSAC, Sampson px
+
+# Step 4
+Hybrid.maskRadius: 10         # r_mask
+Hybrid.minTrackAge: 3         # a_min
+Hybrid.localQualityScale: 0.3 # kappa
+
+# Step 5 (revised values, §12.1/§12.2)
+Hybrid.enableReid: 0           # master ablation switch
+Hybrid.dormantHorizon: 10     # Delta_dormant
+Hybrid.reidRadius: 10.0       # r_reid
+Hybrid.thetaBase: 63          # theta_base, /256
+Hybrid.thetaSlope: 1.2        # beta, bits/frame
+Hybrid.thetaCap: 86           # theta_cap, /256
+Hybrid.secondBestMargin: 0    # delta, 0 = gate off
+Hybrid.useRepresentative: 1
+Hybrid.multiscale: 1          # per-octave detection (0 = level-0-only ablation)
+Hybrid.minDeficitFraction: 0.0   # 0.10 amortises detection; 0 = every frame
+
+# Step 5b (§4.7) — TrackLocalMap replacement
+Hybrid.tlmRadius: 3.0          # r_TLM at octave 0, px; ×1.2^ℓ, ×th (§8: 2–4)
+Hybrid.tlmHamming: 50          # θ_TLM
+Hybrid.tlmMargin: 0            # δ for 5b, 0 = off
+Hybrid.tlmOctaveGate: 1        # |kp.octave − predicted| ≤ 1, as stock
+# §5.4 — dormant buffer stores death-time snapshot (0) or medoid (1, PoC)
+Hybrid.dormantStoreRepresentative: 0
+
+# Dense mapping (keyframe-anchored dense cloud from the depth image).
+# 0 or absent = off: no thread, no depth subscription, nothing changes.
+DenseMapping.enabled: 1
+DenseMapping.decimation: 4            # keep 1 depth pixel per NxN block (960x600 -> 240x150)
+DenseMapping.minDepth: 0.2            # m
+DenseMapping.maxDepth: 8.0            # m
+DenseMapping.voxelSize: 0.05          # m
+DenseMapping.minVoxelPoints: 1        # raise to 2-3 on noisy real depth
+DenseMapping.reintegrateTrans: 0.02   # m; re-integrate a keyframe whose pose moved more than this
+DenseMapping.reintegrateRotDeg: 0.25  # deg; ... or rotated more than this
+DenseMapping.depthBufferFrames: 32    # recent depth frames kept for keyframe matching
+DenseMapping.syncTolerance: 0.005     # s; max |t_depth - t_keyframe|
+DenseMapping.pollPeriodMs: 50
+DenseMapping.maxReintegrationsPerCycle: 20
+DenseMapping.savePath: "dense_map.ply"   # written at shutdown; "" = do not save
+
+# Occupancy grid: ray-casts each keyframe's depth into free / occupied voxels.
+# 0 or absent = off (only the dense cloud above is built).
+DenseMapping.occupancy: 1
+DenseMapping.occVoxelSize: 0.10       # m
+DenseMapping.occRayStride: 2          # free-space rays: 1 in every NxN decimated pixels
+DenseMapping.occProbHit: 0.70         # sensor model (probabilities, as in OctoMap)
+DenseMapping.occProbMiss: 0.40
+DenseMapping.occProbMin: 0.12         # clamping
+DenseMapping.occProbMax: 0.97
+DenseMapping.occThreshold: 0.50       # occupied when p > this
+DenseMapping.occSavePath: "occupied_voxels.ply"   # written at shutdown; "" = do not save
+
+# Second depth camera fused into the same map. Sensor 1 is the camera SLAM tracks
+# (this file's Camera1); its depth arrives on camera/depth. Sensor 2 arrives on
+# camera/depth2. numSensors: 1 (or absent) = single camera, as before.
+DenseMapping.numSensors: 2
+DenseMapping.rangeWeighting: 1        # weight points by stereo depth accuracy, (f*b / z^2)^2
+DenseMapping.motionCompensation: 1    # move sensor 2's image by the tracked motion between its
+                                      # exposure and the keyframe's (the two pairs are not synchronised)
+DenseMapping.sensor1.minDepth: 0.2
+DenseMapping.sensor1.maxDepth: 5.0
+# Sensor 2 = stereo_far: 120 mm baseline, level, mounted 3.5 cm left of and above
+# stereo_near's left eye.
+DenseMapping.sensor2.baseline: 0.12
+DenseMapping.sensor2.minDepth: 0.2
+DenseMapping.sensor2.maxDepth: 8.0
+DenseMapping.sensor2.syncTolerance: 0.035   # s; half a frame at 15 Hz
+# Pose of stereo_far's left optical frame in stereo_near's left optical frame
+# ( = inv(IMU.T_b_c1 of the near file) * IMU.T_b_c1 of the far file ).
+DenseMapping.sensor2.T_c1_s: !!opencv-matrix
+  rows: 4
+  cols: 4
+  dt: f
+  data: [1.0, 0.0, 0.0, -0.035,
+         0.0, 0.9396926, -0.3420201, -0.0657785,
+         0.0, 0.3420201, 0.9396926, -0.0239414,
+         0.0, 0.0, 0.0, 1.0]
+
+Viewer.KeyFrameSize: 0.05
+Viewer.KeyFrameLineWidth: 1.0
+Viewer.GraphLineWidth: 0.9
+Viewer.PointSize: 2.0
+Viewer.CameraSize: 0.08
+Viewer.CameraLineWidth: 3.0
+Viewer.ViewpointX: 0.0
+Viewer.ViewpointY: -0.7
+Viewer.ViewpointZ: -1.8
+Viewer.ViewpointF: 500.0
+Viewer.imageViewScale: 1.0

@@ -4,6 +4,13 @@ project(orbslam3)
 set(ENV{PYTHONPATH} "/opt/ros/jazzy/lib/python3.12/site-packages/")
 set(CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH} ${CMAKE_CURRENT_SOURCE_DIR}/CMakeModules)
 
+# colcon passes no build type, and CMake then compiles with no optimisation
+# at all: Eigen and OpenCV code in the node runs tens to hundreds of times
+# slower. Default to Release; pass -DCMAKE_BUILD_TYPE=Debug to override.
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
 if(NOT CMAKE_CXX_STANDARD)
   set(CMAKE_CXX_STANDARD 14)
 endif()

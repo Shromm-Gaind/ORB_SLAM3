@@ -1,6 +1,7 @@
 #include "stereo-slam-node.hpp"
 
 #include <chrono>
+#include <functional>
 #include <opencv2/core/core.hpp>
 #include <opencv2/imgproc/imgproc.hpp>
 #include <sstream>
@@ -92,6 +93,101 @@ StereoSlamNode::StereoSlamNode(ORB_SLAM3::System* pSLAM, const std::string& strS
     {
         map_points_pub_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("orb_slam3/map_points", 1);
         keyframes_pub_ = this->create_publisher<geometry_msgs::msg::PoseArray>("orb_slam3/keyframes", 1);
+    }
+
+    // ---- Dense mapping ----
+    // The switch is DenseMapping.enabled in the ORB-SLAM3 settings file. When it
+    // is 0 or absent GetDenseMapper() returns nullptr and nothing below exists:
+    // no depth subscription, no publisher, no timer.
+    dense_publish_rate_hz_ = this->declare_parameter<double>("dense_publish_rate_hz", 1.0);
+    if (dense_publish_rate_hz_ <= 0.0)
+    {
+        dense_publish_rate_hz_ = 1.0;
+    }
+    dense_publish_max_duty_ = this->declare_parameter<double>("dense_publish_max_duty", 0.25);
+    if (dense_publish_max_duty_ <= 0.0 || dense_publish_max_duty_ > 1.0)
+    {
+        dense_publish_max_duty_ = 0.25;
+    }
+    dense_publish_max_points_ = this->declare_parameter<int64_t>("dense_publish_max_points", 1000000);
+    dense_mapper_ = m_SLAM->GetDenseMapper();
+    if (dense_mapper_)
+    {
+        if (doRectify)
+        {
+            RCLCPP_WARN(this->get_logger(),
+                        "Dense mapping expects depth registered to the image given to SLAM. do_rectify is on, "
+                        "so camera/depth must already match the RECTIFIED left image.");
+        }
+
+        // Own callback group: depth intake is never queued behind tracking.
+        depth_cb_group_ = this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+        rclcpp::SubscriptionOptions depth_opts;
+        depth_opts.callback_group = depth_cb_group_;
+        if (dense_mapper_->UsesStereo(0))
+        {
+            // The library takes the pair straight from TrackStereo: nothing to subscribe to.
+            RCLCPP_INFO(this->get_logger(), "Dense mapping: sensor 1 depth is matched in-process from the SLAM pair");
+        }
+        else
+        {
+            depth_sub_ = this->create_subscription<ImageMsg>(
+                "camera/depth", rclcpp::QoS(10),
+                [this](const ImageMsg::ConstSharedPtr msg) { GrabDepth(msg, 0); }, depth_opts);
+        }
+
+        // Additional depth cameras (DenseMapping.numSensors > 1 in the settings file).
+        // Sensor n publishes on camera/depth<n>; remap it to the real topic.
+        for (int sensor = 1; sensor < dense_mapper_->GetNumSensors(); ++sensor)
+        {
+            if (dense_mapper_->UsesStereo(sensor))
+            {
+                // Sensor n's rectified pair on camera/left<n> and camera/right<n>; remap them to the real topics.
+                const std::string n = std::to_string(sensor + 1);
+                rclcpp::SubscriptionOptions pair_opts;
+                pair_opts.callback_group = depth_cb_group_;
+                auto left = std::make_shared<message_filters::Subscriber<ImageMsg>>(
+                    this, "camera/left" + n, rmw_qos_profile_default, pair_opts);
+                auto right = std::make_shared<message_filters::Subscriber<ImageMsg>>(
+                    this, "camera/right" + n, rmw_qos_profile_default, pair_opts);
+                auto sync = std::make_shared<message_filters::Synchronizer<approximate_sync_policy>>(
+                    approximate_sync_policy(10), *left, *right);
+                sync->registerCallback(std::bind(&StereoSlamNode::GrabPair, this, std::placeholders::_1,
+                                                 std::placeholders::_2, sensor));
+                pair_subs_.push_back(left);
+                pair_subs_.push_back(right);
+                pair_syncs_.push_back(sync);
+                RCLCPP_INFO(this->get_logger(), "Dense mapping: sensor %d depth is matched in-process from camera/left%s + camera/right%s",
+                            sensor + 1, n.c_str(), n.c_str());
+                continue;
+            }
+            const std::string topic = "camera/depth" + std::to_string(sensor + 1);
+            extra_depth_subs_.push_back(this->create_subscription<ImageMsg>(
+                topic, rclcpp::QoS(10), [this, sensor](const ImageMsg::ConstSharedPtr msg) { GrabDepth(msg, sensor); },
+                depth_opts));
+            RCLCPP_INFO(this->get_logger(), "Dense mapping: depth sensor %d on %s", sensor + 1, topic.c_str());
+        }
+
+        dense_cloud_pub_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("orb_slam3/dense_cloud", 1);
+
+        if (dense_mapper_->HasOccupancy())
+        {
+            // Voxel centres of the ray-cast occupancy grid. Unknown space is whatever is in neither cloud.
+            occupied_voxels_pub_ =
+                this->create_publisher<sensor_msgs::msg::PointCloud2>("orb_slam3/occupied_voxels", 1);
+            free_voxels_pub_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("orb_slam3/free_voxels", 1);
+            RCLCPP_INFO(this->get_logger(),
+                        "Occupancy grid ON (%.2f m voxels): orb_slam3/occupied_voxels, orb_slam3/free_voxels",
+                        dense_mapper_->GetOccupancyVoxelSize());
+        }
+
+        dense_cb_group_ = this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+        const auto dense_period = std::chrono::duration<double>(1.0 / dense_publish_rate_hz_);
+        dense_timer_ = this->create_wall_timer(std::chrono::duration_cast<std::chrono::nanoseconds>(dense_period),
+                                               std::bind(&StereoSlamNode::DenseCloudTimerCallback, this),
+                                               dense_cb_group_);
+        RCLCPP_INFO(this->get_logger(), "Dense mapping ON: depth from camera/depth, cloud on orb_slam3/dense_cloud "
+                                        "at %.1f Hz", dense_publish_rate_hz_);
     }
 
     // ---- TF ----
@@ -195,6 +291,160 @@ void StereoSlamNode::GrabStereo(const ImageMsg::SharedPtr msgLeft, const ImageMs
     {
         std::lock_guard<std::mutex> lk(pose_mutex_);
         last_tracking_state_ = state;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dense mapping: depth intake and cloud publishing
+// ---------------------------------------------------------------------------
+void StereoSlamNode::GrabPair(const ImageMsg::ConstSharedPtr& msgLeft, const ImageMsg::ConstSharedPtr& msgRight,
+                              int sensor)
+{
+    if (!dense_mapper_)
+    {
+        return;
+    }
+    cv_bridge::CvImageConstPtr left, right;
+    try
+    {
+        // Grey, whatever the colour order on the wire. The pair must already be rectified.
+        left = cv_bridge::toCvShare(msgLeft, "mono8");
+        right = cv_bridge::toCvShare(msgRight, "mono8");
+    }
+    catch (cv_bridge::Exception& e)
+    {
+        RCLCPP_ERROR(this->get_logger(), "cv_bridge pair exception: %s", e.what());
+        return;
+    }
+    dense_mapper_->PushStereo(left->image, right->image, Utility::StampToSec(msgLeft->header.stamp), sensor);
+}
+
+void StereoSlamNode::GrabDepth(const ImageMsg::ConstSharedPtr msgDepth, int sensor)
+{
+    if (!dense_mapper_)
+    {
+        return;
+    }
+    cv_bridge::CvImageConstPtr cv_ptrDepth;
+    try
+    {
+        // No conversion: 32FC1 (metres) and 16UC1 (millimetres) are both accepted as they are.
+        cv_ptrDepth = cv_bridge::toCvShare(msgDepth);
+    }
+    catch (cv_bridge::Exception& e)
+    {
+        RCLCPP_ERROR(this->get_logger(), "cv_bridge depth exception: %s", e.what());
+        return;
+    }
+    // The mapper pairs this image with a keyframe by timestamp. For sensor 0 the
+    // stamp must be the one TrackStereo is given for the matching left image; a
+    // further sensor is matched to the nearest keyframe within its tolerance.
+    dense_mapper_->PushDepth(cv_ptrDepth->image, Utility::StampToSec(msgDepth->header.stamp), sensor);
+}
+
+void StereoSlamNode::DenseCloudTimerCallback()
+{
+    if (!dense_mapper_)
+    {
+        return;
+    }
+    // Still paying off the previous publish (see dense_publish_max_duty_).
+    // The revision is left unread, so nothing is missed: the next tick that
+    // gets through publishes the map as it is then.
+    const auto tick_start = std::chrono::steady_clock::now();
+    if (tick_start < dense_next_publish_)
+    {
+        return;
+    }
+    bool published = false;
+    size_t points_sent = 0;
+    double fetch_ms = 0.0;
+    const auto ms_since = [](std::chrono::steady_clock::time_point t) {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+    };
+    // One revision check per tick covers all dense topics: each is republished
+    // when the map changed, or when it has just gained a subscriber.
+    const uint64_t revision = dense_mapper_->GetRevision();
+    const bool changed = revision != dense_last_revision_;
+    dense_last_revision_ = revision;
+    const auto stamp = this->get_clock()->now();
+
+    auto publish = [&](const rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr& pub, size_t& last_subs,
+                       uint32_t& keep_one_in, const std::function<size_t(std::vector<float>&, uint32_t)>& fetch)
+    {
+        if (!pub)
+        {
+            return;
+        }
+        const size_t subs = pub->get_subscription_count();
+        const bool new_subscriber = subs > last_subs;
+        last_subs = subs;
+        if (subs == 0 || (!changed && !new_subscriber))
+        {
+            return;
+        }
+        const auto fetch_start = std::chrono::steady_clock::now();
+        size_t n = fetch(dense_xyz_, keep_one_in);
+        if (dense_publish_max_points_ > 0)
+        {
+            // The map holds about n * keep_one_in voxels; thin to the budget.
+            const size_t budget = static_cast<size_t>(dense_publish_max_points_);
+            const size_t want = std::max<size_t>(1, (n * keep_one_in + budget - 1) / budget);
+            if (want != keep_one_in)
+            {
+                const bool over = n > budget;
+                keep_one_in = static_cast<uint32_t>(want);
+                if (over)
+                {
+                    n = fetch(dense_xyz_, keep_one_in);
+                }
+            }
+        }
+        fetch_ms += ms_since(fetch_start);
+        points_sent += n;
+        std::vector<uint8_t> data(n * 3 * sizeof(float));
+        float* dst = reinterpret_cast<float*>(data.data());
+        // Same rotation as orbPointToRos(), written out on plain floats: this
+        // runs for up to a million points per topic, and going through Eigen
+        // per point is very slow in an unoptimised build.
+        const Eigen::Matrix3f& R = R_ros_orb_;
+        const float r00 = R(0, 0), r01 = R(0, 1), r02 = R(0, 2);
+        const float r10 = R(1, 0), r11 = R(1, 1), r12 = R(1, 2);
+        const float r20 = R(2, 0), r21 = R(2, 1), r22 = R(2, 2);
+        const float* src = dense_xyz_.data();
+        for (size_t i = 0; i < n; ++i)
+        {
+            const float x = src[3 * i], y = src[3 * i + 1], z = src[3 * i + 2];
+            dst[3 * i + 0] = r00 * x + r01 * y + r02 * z;
+            dst[3 * i + 1] = r10 * x + r11 * y + r12 * z;
+            dst[3 * i + 2] = r20 * x + r21 * y + r22 * z;
+        }
+        pub->publish(makeCloud(std::move(data), n, map_frame_id_, stamp));
+        published = true;
+    };
+
+    publish(dense_cloud_pub_, dense_last_sub_count_, dense_keep_one_in_[0],
+            [this](std::vector<float>& xyz, uint32_t keep) { return dense_mapper_->GetCloud(xyz, nullptr, keep); });
+    publish(occupied_voxels_pub_, occupied_last_sub_count_, dense_keep_one_in_[1],
+            [this](std::vector<float>& xyz, uint32_t keep) {
+                return dense_mapper_->GetOccupancy(dense_mapping::Occupancy::Occupied, xyz, nullptr, keep);
+            });
+    publish(free_voxels_pub_, free_last_sub_count_, dense_keep_one_in_[2],
+            [this](std::vector<float>& xyz, uint32_t keep) {
+                return dense_mapper_->GetOccupancy(dense_mapping::Occupancy::Free, xyz, nullptr, keep);
+            });
+
+    if (published)
+    {
+        const auto spent = std::chrono::steady_clock::now() - tick_start;
+        // Where the time goes, every 10 s: reading the map (which includes
+        // waiting for the mapper) versus building and sending the messages.
+        static rclcpp::Clock steady_clock(RCL_STEADY_TIME);
+        RCLCPP_INFO_THROTTLE(this->get_logger(), steady_clock, 10000,
+                             "Dense publish: %zu points, %.0f ms reading the map, %.0f ms in total", points_sent,
+                             fetch_ms, ms_since(tick_start));
+        dense_next_publish_ = tick_start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                               spent / dense_publish_max_duty_);
     }
 }
 
