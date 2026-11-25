@@ -1,0 +1,6 @@
+# Request: empty — just return the latest pose
+---
+# Response
+bool success                          # false if tracking is lost
+geometry_msgs/PoseStamped pose        # latest camera pose in map frame
+int32 tracking_state                  # 0=NOT_INIT, 1=OK(init), 2=OK, 3=LOST, etc.

@@ -1,0 +1,11 @@
+# Request
+bool include_map_points true          # return the full point cloud?
+bool include_keyframes  true          # return keyframe poses?
+---
+# Response
+bool success                          # false if no active map
+sensor_msgs/PointCloud2 map_points    # all map points (XYZ float32) in map frame
+geometry_msgs/PoseArray keyframes     # all keyframe poses in map frame
+uint32 num_map_points                 # convenience: actual point count
+uint32 num_keyframes                  # convenience: actual keyframe count
+uint64 map_id                         # ORB-SLAM3 internal map ID (useful after loop closures)
