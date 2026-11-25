@@ -1,0 +1,20 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>orbslam3_core</name>
+  <version>1.0.0</version>
+  <description>The ORB-SLAM3 library (hybrid KLT front end, dense mapping), as a plain CMake package: find_package(ORB_SLAM3), target ORB_SLAM3::ORB_SLAM3. No ROS dependency; the ROS 2 node is ros2/orbslam3.</description>
+  <maintainer email="sgaind88@gmail.com">Shromm Gaind</maintainer>
+  <license>GPL-3.0-or-later</license>
+
+  <buildtool_depend>cmake</buildtool_depend>
+
+  <depend>eigen</depend>
+  <depend>libopencv-dev</depend>
+  <depend>boost</depend>
+  <depend>libssl-dev</depend>
+
+  <export>
+    <build_type>cmake</build_type>
+  </export>
+</package>

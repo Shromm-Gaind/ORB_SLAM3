@@ -1,0 +1,5 @@
+{
+    "name": "orbslam3_core",
+    "type": "ros.cmake",
+    "cmake-args": ["-DORB_SLAM3_BUILD_EXAMPLES=OFF"]
+}

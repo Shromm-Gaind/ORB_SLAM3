@@ -1,9 +1,31 @@
-cmake_minimum_required(VERSION 2.8)
-project(ORB_SLAM3)
+cmake_minimum_required(VERSION 3.16)
+project(ORB_SLAM3 VERSION 1.0.0 LANGUAGES C CXX)
 
 IF(NOT CMAKE_BUILD_TYPE)
   SET(CMAKE_BUILD_TYPE Release)
 ENDIF()
+
+# Compiling this library takes several gigabytes per source file, and a
+# build tool that starts one compile per core (colcon does) can exhaust a
+# machine's memory. So the compiler is run through a launcher that lets at
+# most ORB_SLAM3_COMPILE_JOBS run at once: by default one per 4 GB of RAM,
+# and never more than the cores. 0 turns the limit off.
+cmake_host_system_information(RESULT _orb_ram_mb QUERY TOTAL_PHYSICAL_MEMORY)
+cmake_host_system_information(RESULT _orb_cores QUERY NUMBER_OF_LOGICAL_CORES)
+math(EXPR _orb_jobs "${_orb_ram_mb} / 4096")
+if(_orb_jobs LESS 1)
+  set(_orb_jobs 1)
+endif()
+if(_orb_jobs GREATER _orb_cores)
+  set(_orb_jobs ${_orb_cores})
+endif()
+set(ORB_SLAM3_COMPILE_JOBS ${_orb_jobs} CACHE STRING
+    "Most compiles to run at once (default: one per 4 GB of RAM); 0 = no limit")
+if(ORB_SLAM3_COMPILE_JOBS GREATER 0 AND NOT CMAKE_CXX_COMPILER_LAUNCHER AND UNIX)
+  set(CMAKE_CXX_COMPILER_LAUNCHER ${CMAKE_CURRENT_SOURCE_DIR}/cmake/limit_jobs.sh ${ORB_SLAM3_COMPILE_JOBS})
+  set(CMAKE_C_COMPILER_LAUNCHER ${CMAKE_CXX_COMPILER_LAUNCHER})
+  message(STATUS "Compiles limited to ${ORB_SLAM3_COMPILE_JOBS} at once (${_orb_ram_mb} MB RAM); -DORB_SLAM3_COMPILE_JOBS=<n> to change")
+endif()
 
 MESSAGE("Build type: " ${CMAKE_BUILD_TYPE})
 
@@ -78,39 +100,71 @@ add_library(${PROJECT_NAME} SHARED
 #   cmake .. -DORB_SLAM3_STEREO_SYCL=ON -DAdaptiveCpp_DIR=<acpp prefix>/lib/cmake/AdaptiveCpp
 # AdaptiveCpp's default "generic" target compiles the kernels at run time
 # for whichever device it finds (its CUDA backend, for an NVIDIA card).
-option(ORB_SLAM3_STEREO_SYCL "Build the stereo matcher's SYCL (GPU) backend; needs AdaptiveCpp" OFF)
+# On by default where AdaptiveCpp is found (CMAKE_PREFIX_PATH, AdaptiveCpp_DIR,
+# or /opt/adaptivecpp); pass -DORB_SLAM3_STEREO_SYCL=OFF to leave it out.
+find_package(AdaptiveCpp CONFIG QUIET PATHS /opt/adaptivecpp)
+option(ORB_SLAM3_STEREO_SYCL "Build the stereo matcher's SYCL (GPU) backend; needs AdaptiveCpp" ${AdaptiveCpp_FOUND})
 if(ORB_SLAM3_STEREO_SYCL)
-  find_package(AdaptiveCpp CONFIG REQUIRED)
+  find_package(AdaptiveCpp CONFIG REQUIRED PATHS /opt/adaptivecpp)
   add_library(${PROJECT_NAME}_stereo_sycl SHARED src/StereoDepthSycl.cc)
   add_sycl_to_target(TARGET ${PROJECT_NAME}_stereo_sycl SOURCES src/StereoDepthSycl.cc)
   target_compile_definitions(${PROJECT_NAME} PRIVATE ORB_SLAM3_STEREO_SYCL)
-  target_link_libraries(${PROJECT_NAME} ${PROJECT_NAME}_stereo_sycl)
+  target_link_libraries(${PROJECT_NAME} PUBLIC ${PROJECT_NAME}_stereo_sycl)
   message(STATUS "Stereo matcher: SYCL backend ON (AdaptiveCpp ${AdaptiveCpp_VERSION})")
+else()
+  message(STATUS "Stereo matcher: SYCL backend OFF (CPU only)")
 endif()
 
+# DBoW2 and g2o are built here as part of this project (targets DBoW2 and
+# g2o), so a build from a clean checkout needs no separate step for them.
+add_subdirectory(Thirdparty/DBoW2)
 add_subdirectory(Thirdparty/g2o)
 
-target_link_libraries(${PROJECT_NAME}
+target_link_libraries(${PROJECT_NAME} PUBLIC
 ${OpenCV_LIBS}
 ${EIGEN3_LIBS}
 ${Pangolin_LIBRARIES}
-${PROJECT_SOURCE_DIR}/Thirdparty/DBoW2/lib/libDBoW2.so
-${PROJECT_SOURCE_DIR}/Thirdparty/g2o/lib/libg2o.so
+DBoW2
+g2o
 -lboost_serialization
 -lcrypto
 )
+
+# What a project that links ORB_SLAM3::ORB_SLAM3 needs to compile against it:
+# the headers include each other and the bundled DBoW2, g2o and Sophus by
+# paths relative to the repository root, so the installed tree keeps that shape
+# under include/ORB_SLAM3.
+target_include_directories(${PROJECT_NAME} PUBLIC
+  $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}>
+  $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
+  $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include/CameraModels>
+  $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/Thirdparty/Sophus>
+  $<INSTALL_INTERFACE:include/ORB_SLAM3>
+  $<INSTALL_INTERFACE:include/ORB_SLAM3/include>
+  $<INSTALL_INTERFACE:include/ORB_SLAM3/include/CameraModels>
+  $<INSTALL_INTERFACE:include/ORB_SLAM3/Thirdparty/Sophus>
+)
+target_include_directories(${PROJECT_NAME} SYSTEM PUBLIC
+  ${EIGEN3_INCLUDE_DIR}
+  ${OpenCV_INCLUDE_DIRS}
+  ${Pangolin_INCLUDE_DIRS}
+)
+target_compile_features(${PROJECT_NAME} PUBLIC cxx_std_17)
 
 # If RealSense SDK is found the library is added and its examples compiled
 if(realsense2_FOUND)
     include_directories(${PROJECT_NAME}
     ${realsense_INCLUDE_DIR}
     )
-    target_link_libraries(${PROJECT_NAME}
+    target_link_libraries(${PROJECT_NAME} PUBLIC
     ${realsense2_LIBRARY}
     )
 endif()
 
-# Build examples
+# The example programs (Examples/, Examples_old/). On by default for a plain
+# CMake build; a colcon workspace turns them off (colcon.pkg).
+option(ORB_SLAM3_BUILD_EXAMPLES "Build the example programs" ON)
+if(ORB_SLAM3_BUILD_EXAMPLES)
 
 # RGB-D examples
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${PROJECT_SOURCE_DIR}/Examples/RGB-D)
@@ -362,3 +416,62 @@ if(realsense2_FOUND)
             Examples_old/Stereo-Inertial/stereo_inertial_realsense_D435i.cc)
     target_link_libraries(stereo_inertial_realsense_D435i_old ${PROJECT_NAME})
 endif()
+
+endif() # ORB_SLAM3_BUILD_EXAMPLES
+
+# ---------------------------------------------------------------------
+# Install and export, so other projects (the ROS 2 node in ros2/, a planner)
+# use the library with
+#     find_package(ORB_SLAM3 REQUIRED)
+#     target_link_libraries(<target> ORB_SLAM3::ORB_SLAM3)
+# ---------------------------------------------------------------------
+include(CMakePackageConfigHelpers)
+
+set(ORB_SLAM3_INSTALL_TARGETS ${PROJECT_NAME} DBoW2 g2o)
+if(ORB_SLAM3_STEREO_SYCL)
+  list(APPEND ORB_SLAM3_INSTALL_TARGETS ${PROJECT_NAME}_stereo_sycl)
+endif()
+# Installed, the libraries find each other beside themselves and keep the
+# paths of what they were linked against (Pangolin, AdaptiveCpp).
+set_target_properties(${ORB_SLAM3_INSTALL_TARGETS} PROPERTIES
+  INSTALL_RPATH "$ORIGIN"
+  INSTALL_RPATH_USE_LINK_PATH TRUE)
+
+install(TARGETS ${ORB_SLAM3_INSTALL_TARGETS}
+  EXPORT ORB_SLAM3Targets
+  LIBRARY DESTINATION lib
+  ARCHIVE DESTINATION lib
+  RUNTIME DESTINATION bin)
+
+install(DIRECTORY include/
+  DESTINATION include/ORB_SLAM3/include
+  FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp")
+install(DIRECTORY Thirdparty/DBoW2/DBoW2 Thirdparty/DBoW2/DUtils
+  DESTINATION include/ORB_SLAM3/Thirdparty/DBoW2
+  FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp")
+install(DIRECTORY Thirdparty/g2o/g2o
+  DESTINATION include/ORB_SLAM3/Thirdparty/g2o
+  FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp")
+install(FILES Thirdparty/g2o/config.h
+  DESTINATION include/ORB_SLAM3/Thirdparty/g2o)
+install(DIRECTORY Thirdparty/Sophus/sophus
+  DESTINATION include/ORB_SLAM3/Thirdparty/Sophus
+  FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp")
+
+install(EXPORT ORB_SLAM3Targets
+  NAMESPACE ORB_SLAM3::
+  DESTINATION lib/cmake/ORB_SLAM3)
+
+configure_package_config_file(cmake/ORB_SLAM3Config.cmake.in
+  ${CMAKE_CURRENT_BINARY_DIR}/ORB_SLAM3Config.cmake
+  INSTALL_DESTINATION lib/cmake/ORB_SLAM3)
+write_basic_package_version_file(
+  ${CMAKE_CURRENT_BINARY_DIR}/ORB_SLAM3ConfigVersion.cmake
+  COMPATIBILITY SameMajorVersion)
+install(FILES
+  ${CMAKE_CURRENT_BINARY_DIR}/ORB_SLAM3Config.cmake
+  ${CMAKE_CURRENT_BINARY_DIR}/ORB_SLAM3ConfigVersion.cmake
+  DESTINATION lib/cmake/ORB_SLAM3)
+
+# For a ROS 2 workspace: lets colcon and ament see the package.
+install(FILES package.xml DESTINATION share/orbslam3_core)

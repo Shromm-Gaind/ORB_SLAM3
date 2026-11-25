@@ -1,0 +1,21 @@
+@PACKAGE_INIT@
+
+# The ORB-SLAM3 library and the DBoW2 and g2o it bundles.
+#
+#     find_package(ORB_SLAM3 REQUIRED)
+#     target_link_libraries(<target> ORB_SLAM3::ORB_SLAM3)
+#
+# brings the include directories (ORB-SLAM3's own, and the bundled DBoW2, g2o
+# and Sophus), C++17, and the libraries it depends on.
+
+include(CMakeFindDependencyMacro)
+find_dependency(OpenCV)
+find_dependency(Eigen3)
+find_dependency(Pangolin)
+
+include("${CMAKE_CURRENT_LIST_DIR}/ORB_SLAM3Targets.cmake")
+
+# Whether this build has the stereo matcher's SYCL (GPU) backend.
+set(ORB_SLAM3_STEREO_SYCL @ORB_SLAM3_STEREO_SYCL@)
+
+check_required_components(ORB_SLAM3)

@@ -1,21 +1,6 @@
-echo "Configuring and building Thirdparty/DBoW2 ..."
+# DBoW2 and g2o are built by the main CMake project below.
 
-cd Thirdparty/DBoW2
-mkdir build
-cd build
-cmake .. -DCMAKE_BUILD_TYPE=Release
-make -j
-
-cd ../../g2o
-
-echo "Configuring and building Thirdparty/g2o ..."
-
-mkdir build
-cd build
-cmake .. -DCMAKE_BUILD_TYPE=Release
-make -j
-
-cd ../../Sophus
+cd Thirdparty/Sophus
 
 echo "Configuring and building Thirdparty/Sophus ..."
 
