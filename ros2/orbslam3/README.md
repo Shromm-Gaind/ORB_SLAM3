@@ -5,8 +5,8 @@ The ROS 2 face of the ORB-SLAM3 library in this repository. It began as
 this repository's log. The package holds no SLAM code: it links the library (`orbslam3_core`, the repository
 root) through `find_package(ORB_SLAM3)` and turns topics into calls and results into topics.
 
-Building is described in the top-level `README.md` ("Building"). In short: link this folder and
-`../orbslam3_msgs` into the workspace's `src/`, then `colcon build --packages-up-to orbslam3`.
+Building is described in the top-level `README.md` ("Building"). In short: link the `ros2/` folder into
+the workspace's `src/`, then `colcon build --packages-up-to orbslam3`.
 
 ## Nodes
 

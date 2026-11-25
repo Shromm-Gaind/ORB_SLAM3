@@ -102,14 +102,12 @@ DBoW2, g2o and Sophus are bundled and built with the library.
 
 ### In a ROS 2 workspace (colcon)
 
-colcon treats the repository root as one package and does not look inside it, so link the two ROS packages into
-the workspace's `src/` beside the repository:
+colcon treats the repository root as one package and does not look inside it, so link the `ros2/` folder into
+the workspace's `src/` (one link; colcon finds both ROS packages through it):
 
 ```bash
-cd <workspace>/src
-ln -s <path to>/ORB_SLAM3/ros2/orbslam3 orbslam3
-ln -s <path to>/ORB_SLAM3/ros2/orbslam3_msgs orbslam3_msgs
-cd .. && colcon build --packages-up-to orbslam3
+ln -s <path to>/ORB_SLAM3/ros2 <workspace>/src/orbslam3_ros
+cd <workspace> && colcon build --packages-up-to orbslam3
 ```
 
 colcon builds the library first, then the messages, then the node, and the node always links the library that
