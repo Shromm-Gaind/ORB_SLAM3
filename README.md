@@ -77,25 +77,46 @@ include/DenseMap.h, src/DenseMap.cc           keyframe-anchored voxel map (Eigen
 include/OccupancyGrid.h, src/OccupancyGrid.cc ray-cast occupancy grid (Eigen only)
 include/DenseMapping.h, src/DenseMapping.cc   dense mapping thread (Atlas polling, depth pairing)
 include/PoseBuffer.h                          tracked-pose history for motion compensation
-Examples/ROS2/orbslam3_ros2_occupancy.patch   occupancy topics for the stereo ROS 2 node
-Examples/ROS2/orbslam3_ros2_fusion.patch      second depth camera for the stereo ROS 2 node
-Examples/ROS2/orbslam3_ros2_publish_throttle.patch   map publishing that scales with map size
-Examples/ROS2/orbslam3_ros2_publish_budget.patch     point budget for the published map topics
-Examples/ROS2/orbslam3_ros2_publish_duty.patch       raises the publishing share to 25%
-Examples/ROS2/orbslam3_ros2_publish_timing.patch     logs where publishing time goes
-Examples/ROS2/orbslam3_ros2_release_build.patch      builds the node optimised by default
-Examples/ROS2/orbslam3_ros2_stereo_source.patch      image pairs for sensors whose depth is matched in-process
 include/StereoDepth.h, src/StereoDepth.cc           depth from a rectified stereo pair (SGM + TV-L1)
 src/StereoDepthSycl.cc                              ... its GPU backend (SYCL, built with AdaptiveCpp; optional)
 Vocabulary/train_vocab.cc           offline DBoW2 vocabulary training
 Tests/                              unit tests (GoogleTest) and Python parity dump
-Examples/ROS2/...                   stereo ROS 2 node
+ros2/orbslam3/                      ROS 2 nodes around the library (package orbslam3)
+ros2/orbslam3_msgs/                 their service definitions
+cmake/ORB_SLAM3Config.cmake.in      what find_package(ORB_SLAM3) loads
+package.xml, colcon.pkg             the library as a colcon package (orbslam3_core)
 ```
 
 ## Building
 
-Install the dependencies of upstream ORB-SLAM3 (Eigen3, Pangolin, OpenCV, and
-the bundled DBoW2, g2o and Sophus), then:
+The repository holds three packages:
+
+| Package | Where | What |
+|---|---|---|
+| `orbslam3_core` | repository root | The library. Plain CMake, no ROS. Installs and exports itself as `ORB_SLAM3` |
+| `orbslam3_msgs` | `ros2/orbslam3_msgs` | Service definitions for the node |
+| `orbslam3` | `ros2/orbslam3` | The ROS 2 nodes. Links the library; holds no SLAM code |
+
+Install the dependencies of upstream ORB-SLAM3 first (Eigen3, Pangolin, OpenCV, Boost serialization, OpenSSL).
+DBoW2, g2o and Sophus are bundled and built with the library.
+
+### In a ROS 2 workspace (colcon)
+
+colcon treats the repository root as one package and does not look inside it, so link the two ROS packages into
+the workspace's `src/` beside the repository:
+
+```bash
+cd <workspace>/src
+ln -s <path to>/ORB_SLAM3/ros2/orbslam3 orbslam3
+ln -s <path to>/ORB_SLAM3/ros2/orbslam3_msgs orbslam3_msgs
+cd .. && colcon build --packages-up-to orbslam3
+```
+
+colcon builds the library first, then the messages, then the node, and the node always links the library that
+was just built. The example programs are left out of this build (`colcon.pkg`). The repository itself may sit
+anywhere colcon finds it (in `src/`, or elsewhere in the workspace as long as no `COLCON_IGNORE` hides it).
+
+### On its own (plain CMake)
 
 ```bash
 git clone <this repository> ORB_SLAM3
@@ -104,9 +125,31 @@ chmod +x build.sh
 ./build.sh
 ```
 
-This builds `lib/libORB_SLAM3.so` and the executables in `Examples/`. Sophus is
-built with `-DBUILD_TESTS=OFF`. The ROS 2 node is built separately in its
-workspace and loads the shared library at run time.
+This builds `lib/libORB_SLAM3.so` and the executables in `Examples/` (`-DORB_SLAM3_BUILD_EXAMPLES=OFF` skips
+them). To install it for other projects, `cmake --install build --prefix <prefix>`.
+
+### Memory while compiling
+
+The library's sources take several gigabytes each to compile, and a build tool that starts one compile per core
+(colcon does) can run a machine out of memory. The build therefore runs the compiler through
+`cmake/limit_jobs.sh`, which lets at most `ORB_SLAM3_COMPILE_JOBS` compiles run at once: by default one per 4 GB
+of RAM. Pass `-DORB_SLAM3_COMPILE_JOBS=<n>` to change it, or `0` for no limit.
+
+### Using the library from another project
+
+Any CMake project, ROS or not, links it the same way:
+
+```cmake
+find_package(ORB_SLAM3 REQUIRED)
+target_link_libraries(my_planner ORB_SLAM3::ORB_SLAM3)
+```
+
+The target carries the include directories (ORB-SLAM3's own and the bundled DBoW2, g2o and Sophus), C++17, and
+Pangolin, OpenCV and Eigen. In a colcon workspace add `<depend>orbslam3_core</depend>` to the project's
+`package.xml` so it is built after the library; outside one, point `CMAKE_PREFIX_PATH` at the install prefix.
+`ORB_SLAM3::System::GetDenseMapper()` is then the way to the dense map and `QueryOccupancy`.
+
+### Tests
 
 Unit tests build as a separate project that compiles the frontend sources
 directly, without linking ORB-SLAM3:
@@ -122,9 +165,12 @@ cmake .. && make
 Stereo, from a ROS 2 bag of the simulator's left/right topics:
 
 ```bash
-ros2 run <package> stereo <vocabulary.txt> <config.yaml>
+ros2 run orbslam3 stereo <vocabulary.txt> <config.yaml> false \
+  --ros-args -r camera/left:=<left image topic> -r camera/right:=<right image topic>
 ros2 bag play <sequence> --rate 1.0
 ```
+
+The node's topics, parameters and settings files are described in `ros2/orbslam3/README.md`.
 
 At rate 1.0 the recorded 28.6 Hz exceeds what either frontend processes, so
 frames are dropped and the fraction processed is reported at shutdown. A rate
@@ -273,24 +319,17 @@ old pose and casts them again at the new one.
 From C++: `GetDenseMapper()->QueryOccupancy(p)` returns `Unknown`, `Free` or
 `Occupied` for a point in the ORB-SLAM3 world frame, and `GetOccupancy()`
 returns the voxel centres of either state. The ROS 2 node publishes them as
-`orb_slam3/occupied_voxels` and `orb_slam3/free_voxels`
-(`Examples/ROS2/orbslam3_ros2_occupancy.patch`, applied with `git apply` in
-the node repository).
+`orb_slam3/occupied_voxels` and `orb_slam3/free_voxels`.
 
 These topics carry the whole map, so each publish costs time proportional to
-its size, and the dense mapper waits while the map is being read. With
-`Examples/ROS2/orbslam3_ros2_publish_throttle.patch` the node spends at most
-a fraction `dense_publish_max_duty` (default 0.25 with
-`orbslam3_ros2_publish_duty.patch`) of wall time publishing:
-the interval between publishes grows with the map. With
-`Examples/ROS2/orbslam3_ros2_publish_budget.patch` (apply after the throttle
-patch) each topic is also thinned to at most `dense_publish_max_points`
-points (default 1000000, 0 = no limit), always keeping the same voxels, so
-RViz's load stays bounded. The map and the saved PLY files are never
-thinned. Build the node optimised
-(`orbslam3_ros2_release_build.patch`, or `--cmake-args
--DCMAKE_BUILD_TYPE=Release`): colcon's default is no optimisation, which
-made converting the points for a message take 1.8 s per million. They are for looking at;
+its size, and the dense mapper waits while the map is being read. The node
+therefore spends at most a fraction `dense_publish_max_duty` (default 0.25)
+of wall time publishing: the interval between publishes grows with the map.
+Each topic is also thinned to at most `dense_publish_max_points` points
+(default 1000000, 0 = no limit), always keeping the same voxels, so RViz's
+load stays bounded. The map and the saved PLY files are never thinned. The
+node builds optimised by default; an unoptimised build took 1.8 s per
+million points to fill a message. They are for looking at;
 a planner should call `QueryOccupancy` instead. `free_voxels` is by far the
 largest (millions of points); leave it unsubscribed unless you need it.
 
@@ -331,8 +370,7 @@ image is attached to the keyframe nearest to it in time.
 | `DenseMapping.sensorN.syncTolerance` | 0.035 | Largest time difference to the keyframe, s |
 
 Depth for sensor N is passed with `PushDepth(depth, t, N-1)`; the ROS 2 node
-subscribes to `camera/depthN` for it
-(`Examples/ROS2/orbslam3_ros2_fusion.patch`). With more than one sensor the
+subscribes to `camera/depthN` for it. With more than one sensor the
 `[Dense]` status shows per-sensor counts and how many images were placed with
 and without motion compensation.
 
@@ -374,11 +412,14 @@ recorded in the simulator's bags.
 
 #### Building the SYCL backend
 
-The SYCL backend is off by default and needs [AdaptiveCpp](https://github.com/AdaptiveCpp/AdaptiveCpp) built with
-its CUDA backend (developed against AdaptiveCpp 25.10, LLVM/clang 18 and CUDA 12.9):
+The SYCL backend needs [AdaptiveCpp](https://github.com/AdaptiveCpp/AdaptiveCpp) built with its CUDA backend
+(developed against AdaptiveCpp 25.10, LLVM/clang 18 and CUDA 12.9). It is built whenever CMake finds AdaptiveCpp
+(in `CMAKE_PREFIX_PATH`, `AdaptiveCpp_DIR`, or `/opt/adaptivecpp`) and left out otherwise; the configure log says
+which. To force it either way:
 
 ```
 cmake .. -DORB_SLAM3_STEREO_SYCL=ON -DAdaptiveCpp_DIR=<acpp prefix>/lib/cmake/AdaptiveCpp
+cmake .. -DORB_SLAM3_STEREO_SYCL=OFF
 ```
 
 Only `src/StereoDepthSycl.cc` is compiled by AdaptiveCpp, into `lib/libORB_SLAM3_stereo_sycl.so`, which

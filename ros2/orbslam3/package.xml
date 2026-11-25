@@ -20,7 +20,7 @@
   <depend>tf2_ros</depend>
   <depend>tf2_eigen</depend>
   <depend>eigen</depend>
-  <depend>Pangolin</depend>
+  <depend>orbslam3_core</depend>
   <depend>orbslam3_msgs</depend>
 
   <export>
