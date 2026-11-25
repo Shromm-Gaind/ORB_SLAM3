@@ -465,6 +465,12 @@ void filled(int width, const std::vector<float>& disparity, float sign, std::vec
 std::unique_ptr<StereoBackend> make_cpu_stereo_backend()
 { return std::unique_ptr<StereoBackend>(new CpuBackend()); }
 
+#ifndef ORB_SLAM3_STEREO_SYCL
+// Built without the SYCL backend (src/StereoDepthSycl.cc defines it otherwise).
+std::unique_ptr<StereoBackend> make_sycl_stereo_backend()
+{ return nullptr; }
+#endif
+
 namespace stereo {
 
 void drop_specks(int width, std::vector<float>& disparity)

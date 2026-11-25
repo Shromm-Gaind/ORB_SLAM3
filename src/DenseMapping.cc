@@ -220,6 +220,17 @@ bool DenseMapping::LoadConfig(const std::string& strSettingsFile, dense_mapping:
         readOptional(fs, "DenseMapping.stereo.refine", refine);
         cfg.stereo_refine = refine != 0;
         readOptional(fs, "DenseMapping.stereo.backlog", cfg.stereo_backlog);
+        {
+            cv::FileNode node = fs["DenseMapping.stereo.backend"];
+            if (!node.empty() && node.isString())
+                cfg.stereo_backend = node.string();
+            if (cfg.stereo_backend != "cpu" && cfg.stereo_backend != "sycl")
+            {
+                std::cout << "[Dense] DenseMapping.stereo.backend \"" << cfg.stereo_backend
+                          << "\" is not \"cpu\" or \"sycl\"; using \"cpu\"" << std::endl;
+                cfg.stereo_backend = "cpu";
+            }
+        }
         int rgb = 0; // the same key tells tracking the channel order of the images it is given
         readOptional(fs, "Camera.RGB", rgb);
         cfg.stereo_rgb_order = rgb != 0;
@@ -442,12 +453,20 @@ void DenseMapping::MatchStereo(Pending& p)
         cfg.eight_paths = mCfg.stereo_eight_paths;
         cfg.census_slack = mCfg.stereo_census_slack;
         cfg.refine = mCfg.stereo_refine;
+        std::unique_ptr<dense_mapping::StereoBackend> device;
+        if (mCfg.stereo_backend == "sycl")
+        {
+            device = dense_mapping::make_sycl_stereo_backend();
+            if (!device)
+                std::cout << "[Dense]   sensor " << (p.sensor + 1) << ": DenseMapping.stereo.backend is \"sycl\" but "
+                          << "this build has no SYCL backend or no GPU was found; matching on the CPU" << std::endl;
+        }
+        const std::string where = device ? device->name() : "cpu";
         matcher.reset(new dense_mapping::StereoMatcher(p.pair.width, p.pair.height, s.K.fx * s.baseline_m,
-                                                       s.min_depth_m, s.max_depth_m, cfg));
-        if (Verbose::on)
-            std::cout << "[Dense]   sensor " << (p.sensor + 1) << ": stereo matcher " << p.pair.width << "x"
-                      << p.pair.height << ", " << matcher->levels() << " disparity levels, "
-                      << (cfg.eight_paths ? 8 : 5) << " paths" << (cfg.refine ? ", TV-L1 refined" : "") << std::endl;
+                                                       s.min_depth_m, s.max_depth_m, cfg, std::move(device)));
+        std::cout << "[Dense]   sensor " << (p.sensor + 1) << ": stereo matcher on " << where << ", "
+                  << p.pair.width << "x" << p.pair.height << ", " << matcher->levels() << " disparity levels, "
+                  << (cfg.eight_paths ? 8 : 5) << " paths" << (cfg.refine ? ", TV-L1 refined" : "") << std::endl;
     }
     const Timing::TimePoint tStart = Timing::Now();
     const std::vector<float>& depth = matcher->depth(p.pair.left.data(), p.pair.right.data());

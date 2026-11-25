@@ -65,10 +65,28 @@ file(GLOB_RECURSE HEADER_FILES CONFIGURE_DEPENDS
   ${CMAKE_CURRENT_SOURCE_DIR}/include/*.h
 )
 
+# The stereo matcher's GPU backend is SYCL and needs AdaptiveCpp's compiler,
+# so it is built as its own small library (below) and kept out of this one.
+list(FILTER SRC_FILES EXCLUDE REGEX "/StereoDepthSycl\\.cc$")
+
 add_library(${PROJECT_NAME} SHARED
   ${SRC_FILES}
   ${HEADER_FILES}
 )
+
+# Stereo matching on the GPU, for DenseMapping.stereo.backend: "sycl".
+#   cmake .. -DORB_SLAM3_STEREO_SYCL=ON -DAdaptiveCpp_DIR=<acpp prefix>/lib/cmake/AdaptiveCpp
+# AdaptiveCpp's default "generic" target compiles the kernels at run time
+# for whichever device it finds (its CUDA backend, for an NVIDIA card).
+option(ORB_SLAM3_STEREO_SYCL "Build the stereo matcher's SYCL (GPU) backend; needs AdaptiveCpp" OFF)
+if(ORB_SLAM3_STEREO_SYCL)
+  find_package(AdaptiveCpp CONFIG REQUIRED)
+  add_library(${PROJECT_NAME}_stereo_sycl SHARED src/StereoDepthSycl.cc)
+  add_sycl_to_target(TARGET ${PROJECT_NAME}_stereo_sycl SOURCES src/StereoDepthSycl.cc)
+  target_compile_definitions(${PROJECT_NAME} PRIVATE ORB_SLAM3_STEREO_SYCL)
+  target_link_libraries(${PROJECT_NAME} ${PROJECT_NAME}_stereo_sycl)
+  message(STATUS "Stereo matcher: SYCL backend ON (AdaptiveCpp ${AdaptiveCpp_VERSION})")
+endif()
 
 add_subdirectory(Thirdparty/g2o)
 

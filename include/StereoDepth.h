@@ -82,6 +82,11 @@ public:
 
 std::unique_ptr<StereoBackend> make_cpu_stereo_backend();
 
+// The GPU backend, written in SYCL (src/StereoDepthSycl.cc, built with
+// AdaptiveCpp). Null when the library was built without it
+// (ORB_SLAM3_STEREO_SYCL) or no GPU is found.
+std::unique_ptr<StereoBackend> make_sycl_stereo_backend();
+
 namespace stereo {
 
 // The most disparity levels a matcher searches.

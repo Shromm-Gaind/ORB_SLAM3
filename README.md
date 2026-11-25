@@ -86,6 +86,7 @@ Examples/ROS2/orbslam3_ros2_publish_timing.patch     logs where publishing time 
 Examples/ROS2/orbslam3_ros2_release_build.patch      builds the node optimised by default
 Examples/ROS2/orbslam3_ros2_stereo_source.patch      image pairs for sensors whose depth is matched in-process
 include/StereoDepth.h, src/StereoDepth.cc           depth from a rectified stereo pair (SGM + TV-L1)
+src/StereoDepthSycl.cc                              ... its GPU backend (SYCL, built with AdaptiveCpp; optional)
 Vocabulary/train_vocab.cc           offline DBoW2 vocabulary training
 Tests/                              unit tests (GoogleTest) and Python parity dump
 Examples/ROS2/...                   stereo ROS 2 node
@@ -345,6 +346,7 @@ Each sensor's depth can come from one of two places, chosen per sensor:
 | `DenseMapping.stereo.paths` | 5 | 5 or 8 cost-aggregation paths. 8 is better on weak texture and keeps the whole cost volume in memory |
 | `DenseMapping.stereo.censusSlack` | 0 | Grey levels a neighbour must be darker by to count in the census. 0 for a real camera, 3 for rendered (dithered) images |
 | `DenseMapping.stereo.refine` | 1 | Refine below a pixel with TV-L1 flow along the row, both ways, kept where the two agree |
+| `DenseMapping.stereo.backend` | `"cpu"` | `"cpu"` or `"sycl"` (GPU; see below). Falls back to the CPU if the build has no SYCL backend or no GPU is found |
 | `DenseMapping.stereo.backlog` | 64 | Keyframe pairs that may wait for the matcher; beyond this the oldest are skipped (counted as `no_depth`) |
 
 With `"stereo"`, sensor 1 needs no topic at all: `System::TrackStereo` hands the rectified pair it tracks on to
@@ -358,11 +360,34 @@ up belonging to a keyframe, so tracking never waits for it and most frames are n
 
 The matcher (`include/StereoDepth.h`) is a port of the author's Rust/CUDA matcher: census, semi-global matching,
 uniqueness and left-right checks, speck removal, optional TV-L1 refinement. Its two heavy stages sit behind a
-`StereoBackend` interface. **Only the CPU backend exists so far**, and it is a reference, not a real-time path:
-on a desktop core a 960x600 pair with 148 disparity levels takes about 0.3 s unrefined and about 2.2 s refined,
-against roughly 12 ms for the same kernels in CUDA. Until a GPU backend is added, keep `depthSource: "image"`
-for live runs. The CPU backend gives bit-identical disparities to the CUDA kernels it was ported from, and with
-`paths: 8`, `censusSlack: 3`, `refine: 1` reproduces the depth recorded in the simulator's bags.
+`StereoBackend` interface with two implementations, chosen by `DenseMapping.stereo.backend`:
+
+| Backend | Where it runs | 960x600 pair, 8 paths, refined |
+|---|---|---|
+| `"cpu"` | one core, standard library only | about 2.4 s (0.3 s with 5 paths and no refinement) |
+| `"sycl"` | a GPU, through SYCL (`src/StereoDepthSycl.cc`) | about 30 ms on an RTX 4090, half of it the host-side steps |
+
+The CPU backend is the reference, not a real-time path: at keyframe rate it falls behind and the mapper skips
+keyframes. Both give bit-identical disparities to the CUDA kernels they were ported from (the TV-L1 flow agrees
+to about a thousandth of a pixel), and with `paths: 8`, `censusSlack: 3`, `refine: 1` reproduce the depth
+recorded in the simulator's bags.
+
+#### Building the SYCL backend
+
+The SYCL backend is off by default and needs [AdaptiveCpp](https://github.com/AdaptiveCpp/AdaptiveCpp) built with
+its CUDA backend (developed against AdaptiveCpp 25.10, LLVM/clang 18 and CUDA 12.9):
+
+```
+cmake .. -DORB_SLAM3_STEREO_SYCL=ON -DAdaptiveCpp_DIR=<acpp prefix>/lib/cmake/AdaptiveCpp
+```
+
+Only `src/StereoDepthSycl.cc` is compiled by AdaptiveCpp, into `lib/libORB_SLAM3_stereo_sycl.so`, which
+`libORB_SLAM3.so` then links; the rest of the library keeps its usual compiler. With AdaptiveCpp's default
+`generic` target the kernels are compiled for the GPU the first time they run (about a second, cached under
+`~/.acpp` afterwards), so the first keyframe of the first run is slow. If the library was built without the
+backend, or no GPU is found at run time, `backend: "sycl"` says so once and matches on the CPU.
+
+`Tests/` has the same option; with it, `test_StereoDepthSycl` checks the GPU backend against the CPU one.
 
 ## Reproducing the thesis configurations
 

@@ -186,6 +186,24 @@ target_include_directories(test_StereoDepth PRIVATE ${HYBRID_MODULE_DIR}/include
 target_link_libraries(test_StereoDepth PRIVATE ${HYBRID_GTEST_LIBS})
 add_test(NAME StereoDepth COMMAND test_StereoDepth)
 
+# ---- The matcher's SYCL (GPU) backend against the CPU one. Off unless asked for:
+#        cmake .. -DORB_SLAM3_STEREO_SYCL=ON -DAdaptiveCpp_DIR=<acpp prefix>/lib/cmake/AdaptiveCpp
+#      The tests skip themselves on a machine with no GPU.
+option(ORB_SLAM3_STEREO_SYCL "Test the stereo matcher's SYCL (GPU) backend; needs AdaptiveCpp" OFF)
+if(ORB_SLAM3_STEREO_SYCL)
+    find_package(AdaptiveCpp CONFIG REQUIRED)
+    add_library(stereo_sycl SHARED ${HYBRID_MODULE_DIR}/src/StereoDepthSycl.cc)
+    target_include_directories(stereo_sycl PRIVATE ${HYBRID_MODULE_DIR}/include)
+    add_sycl_to_target(TARGET stereo_sycl SOURCES ${HYBRID_MODULE_DIR}/src/StereoDepthSycl.cc)
+    add_executable(test_StereoDepthSycl
+        test_StereoDepthSycl.cc
+        ${HYBRID_MODULE_DIR}/src/StereoDepth.cc)
+    target_compile_definitions(test_StereoDepthSycl PRIVATE ORB_SLAM3_STEREO_SYCL)
+    target_include_directories(test_StereoDepthSycl PRIVATE ${HYBRID_MODULE_DIR}/include)
+    target_link_libraries(test_StereoDepthSycl PRIVATE stereo_sycl ${HYBRID_GTEST_LIBS})
+    add_test(NAME StereoDepthSycl COMMAND test_StereoDepthSycl)
+endif()
+
 # ---- DenseMap tests (need Eigen only; no ORB-SLAM3, OpenCV or Pangolin)
 find_package(Eigen3 QUIET)
 if(Eigen3_FOUND)
