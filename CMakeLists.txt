@@ -163,6 +163,14 @@ endif()
 
 # The example programs (Examples/, Examples_old/). On by default for a plain
 # CMake build; a colcon workspace turns them off (colcon.pkg).
+option(ORB_SLAM3_BUILD_BRIDGE "Build orbslam3_bridge: ORB-SLAM3 on a stereo stream, without ROS (bridge/README.md)" ON)
+if(ORB_SLAM3_BUILD_BRIDGE)
+  add_executable(orbslam3_bridge bridge/stream_bridge.cc)
+  target_link_libraries(orbslam3_bridge ${PROJECT_NAME})
+  set_target_properties(orbslam3_bridge PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+  install(TARGETS orbslam3_bridge RUNTIME DESTINATION bin)
+endif()
+
 option(ORB_SLAM3_BUILD_EXAMPLES "Build the example programs" ON)
 if(ORB_SLAM3_BUILD_EXAMPLES)
 

@@ -1,0 +1,806 @@
+/**
+ * This file is part of ORB-SLAM3
+ *
+ * Copyright (C) 2026 Shromm Gaind.
+ *
+ * ORB-SLAM3 is free software: you can redistribute it and/or modify it under the terms of the GNU General Public
+ * License as published by the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * ORB-SLAM3 is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even
+ * the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License along with ORB-SLAM3.
+ * If not, see <http://www.gnu.org/licenses/>.
+ */
+
+// orbslam3_bridge: ORB-SLAM3 on a stereo stream, without ROS (bridge/README.md).
+//
+// It connects to the simulator's stereo stream, tracks one pair, hands any
+// other pair to the dense mapper, and sends base_link's pose in the map as
+// one UDP datagram a tracked frame.
+
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <csignal>
+#include <deque>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <cmath>
+#include <map>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <opencv2/core/core.hpp>
+
+#include "Atlas.h"
+#include "DenseMapping.h"
+#include "ImuTypes.h"
+#include "StereoStream.h"
+#include "System.h"
+#include "Tracking.h"
+
+namespace {
+
+std::atomic<bool> gStop{false};
+
+void OnSignal(int)
+{
+    gStop = true;
+}
+
+struct Options {
+    std::string vocabulary;
+    std::string settings;
+    std::string stream = "127.0.0.1:47810";
+    std::string out = "127.0.0.1:47820";
+    std::string track = "stereo_far";
+    std::string log_dir;
+    bool every_frame = false;
+    bool exit_on_end = false;
+    bool viewer = false;
+    bool inertial = false;
+    bool ahead_log = false;
+    bool window_log = false;
+    double map_hz = 2.0;
+    int map_min_hits = 3;
+    double map_after_m = 2.0;
+};
+
+void Usage()
+{
+    std::cerr << "Usage: orbslam3_bridge <vocabulary> <settings.yaml> [options]\n"
+                 "  --stream host:port   the stereo stream to connect to (127.0.0.1:47810)\n"
+                 "  --out host:port      where the pose datagrams go (127.0.0.1:47820)\n"
+                 "  --track name         the pair that is tracked (stereo_far); the others feed the dense map\n"
+                 "  --log-dir dir        write vslam.tum there: base_link in the map, each tracked frame\n"
+                 "  --every-frame        track every frame, however late; default: skip to the newest\n"
+                 "  --exit-on-end        end when the stream closes; default: connect again\n"
+                 "  --viewer             open the Pangolin viewer\n"
+                 "  --inertial           stereo-inertial: track with the tracked pair's IMU samples too\n"
+                 "  --map-hz rate        how often the map round the vehicle goes out with the poses (2); 0 never\n"
+                 "  --map-after-m d      and only once the vehicle is this far from where the current map began (2)\n"
+                 "  --map-min-hits n     a voxel is occupied in that map once this many keyframes have hit it (3)\n"
+                 "  --window-log         with --log-dir, write windows.bin: each map window sent, its columns' occupied\n"
+                 "                       levels as sent and as every hit has them (bridge/README.md)\n"
+                 "  --ahead-log          with --log-dir, write ahead.bin and ahead_cloud.bin: what the occupancy grid\n"
+                 "                       and the dense cloud know of each column round the vehicle (bridge/README.md)\n";
+}
+
+bool Parse(int argc, char** argv, Options& o)
+{
+    std::vector<std::string> positional;
+    for (int i = 1; i < argc; ++i)
+    {
+        const std::string a = argv[i];
+        auto value = [&](std::string& into) {
+            if (i + 1 >= argc)
+                return false;
+            into = argv[++i];
+            return true;
+        };
+        if (a == "--stream") { if (!value(o.stream)) return false; }
+        else if (a == "--out") { if (!value(o.out)) return false; }
+        else if (a == "--track") { if (!value(o.track)) return false; }
+        else if (a == "--log-dir") { if (!value(o.log_dir)) return false; }
+        else if (a == "--every-frame") o.every_frame = true;
+        else if (a == "--exit-on-end") o.exit_on_end = true;
+        else if (a == "--viewer") o.viewer = true;
+        else if (a == "--inertial") o.inertial = true;
+        else if (a == "--ahead-log") o.ahead_log = true;
+        else if (a == "--window-log") o.window_log = true;
+        else if (a == "--map-min-hits") { std::string v; if (!value(v)) return false; o.map_min_hits = std::atoi(v.c_str()); }
+        else if (a == "--map-after-m") { std::string v; if (!value(v)) return false; o.map_after_m = std::atof(v.c_str()); }
+        else if (a == "--map-hz") { std::string v; if (!value(v)) return false; o.map_hz = std::atof(v.c_str()); }
+        else if (a.rfind("--", 0) == 0) return false;
+        else positional.push_back(a);
+    }
+    if (positional.size() != 2)
+        return false;
+    o.vocabulary = positional[0];
+    o.settings = positional[1];
+    return true;
+}
+
+bool Resolve(const std::string& address, int type, addrinfo** result)
+{
+    const auto colon = address.rfind(':');
+    if (colon == std::string::npos)
+        return false;
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = type;
+    return getaddrinfo(address.substr(0, colon).c_str(), address.substr(colon + 1).c_str(), &hints, result) == 0;
+}
+
+// A connected TCP socket to the stream, or -1.
+int Connect(const std::string& address)
+{
+    addrinfo* info = nullptr;
+    if (!Resolve(address, SOCK_STREAM, &info))
+        return -1;
+    int fd = socket(info->ai_family, info->ai_socktype, info->ai_protocol);
+    if (fd >= 0 && connect(fd, info->ai_addr, info->ai_addrlen) != 0)
+    {
+        close(fd);
+        fd = -1;
+    }
+    freeaddrinfo(info);
+    if (fd >= 0)
+    {
+        timeval timeout{0, 200000};
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    }
+    return fd;
+}
+
+// Reads exactly n bytes; false when the stream closed or the run is stopping.
+bool ReadAll(int fd, std::uint8_t* into, std::size_t n)
+{
+    std::size_t got = 0;
+    while (got < n)
+    {
+        if (gStop)
+            return false;
+        const ssize_t r = recv(fd, into + got, n - got, 0);
+        if (r > 0)
+            got += static_cast<std::size_t>(r);
+        else if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
+            return false;
+    }
+    return true;
+}
+
+struct Frame {
+    bridge::PairHeader header;
+    cv::Mat left, right;
+};
+
+// The tracked pair's frames between the reader and the tracker.
+class FrameQueue {
+public:
+    explicit FrameQueue(bool keepAll) : mKeepAll(keepAll) {}
+
+    void Push(Frame&& frame)
+    {
+        std::unique_lock<std::mutex> lock(mMutex);
+        if (mKeepAll)
+        {
+            mRoom.wait(lock, [&] { return mFrames.size() < kMostWaiting || gStop; });
+        }
+        else if (!mFrames.empty())
+        {
+            mDropped += mFrames.size();
+            mFrames.clear();
+        }
+        mFrames.push_back(std::move(frame));
+        mReady.notify_one();
+    }
+
+    bool Pop(Frame& frame)
+    {
+        std::unique_lock<std::mutex> lock(mMutex);
+        mReady.wait_for(lock, std::chrono::milliseconds(100), [&] { return !mFrames.empty(); });
+        if (mFrames.empty())
+            return false;
+        frame = std::move(mFrames.front());
+        mFrames.pop_front();
+        mRoom.notify_one();
+        return true;
+    }
+
+    std::uint32_t Dropped()
+    {
+        std::lock_guard<std::mutex> lock(mMutex);
+        return mDropped;
+    }
+
+private:
+    static constexpr std::size_t kMostWaiting = 8;
+    const bool mKeepAll;
+    std::mutex mMutex;
+    std::condition_variable mReady, mRoom;
+    std::deque<Frame> mFrames;
+    std::uint32_t mDropped = 0;
+};
+
+// Each pair's IMU samples between the reader and the tracker, the oldest first.
+class ImuBuffer {
+public:
+    void Push(std::uint16_t pair, const bridge::ImuSample& sample)
+    {
+        std::lock_guard<std::mutex> lock(mMutex);
+        auto& samples = mSamples[pair];
+        samples.push_back(sample);
+        if (samples.size() > kMostWaiting)
+            samples.pop_front();
+    }
+
+    // The pair's samples up to t, taken out, as ORB-SLAM3 wants them: accelerometer then gyro.
+    std::vector<ORB_SLAM3::IMU::Point> Take(std::uint16_t pair, double t)
+    {
+        std::lock_guard<std::mutex> lock(mMutex);
+        std::vector<ORB_SLAM3::IMU::Point> taken;
+        auto& samples = mSamples[pair];
+        while (!samples.empty() && samples.front().t <= t + 1e-6)
+        {
+            const auto& s = samples.front();
+            taken.emplace_back(s.accel[0], s.accel[1], s.accel[2], s.gyro[0], s.gyro[1], s.gyro[2], s.t);
+            samples.pop_front();
+        }
+        return taken;
+    }
+
+private:
+    static constexpr std::size_t kMostWaiting = 8000;
+    std::mutex mMutex;
+    std::map<std::uint16_t, std::deque<bridge::ImuSample>> mSamples;
+};
+
+// The reader thread: frames off the stream, the tracked pair's into the queue,
+// every other pair's straight to the dense mapper as its next sensor, and the
+// pairs' IMU samples into the buffer.
+void ReadStream(const Options& options, ORB_SLAM3::DenseMapping* dense, FrameQueue& queue, ImuBuffer& imu,
+                std::atomic<bool>& ended)
+{
+    std::map<std::uint16_t, int> sensors;
+    std::vector<std::uint8_t> header(bridge::kHeaderBytes);
+    std::vector<std::uint8_t> samples;
+    while (!gStop)
+    {
+        const int fd = Connect(options.stream);
+        if (fd < 0)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            continue;
+        }
+        std::cout << "[Bridge] connected to the stream at " << options.stream << std::endl;
+        while (ReadAll(fd, header.data(), bridge::kPrefixBytes))
+        {
+            if (bridge::IsImu(header.data()))
+            {
+                const auto pair = bridge::Read<std::uint16_t>(header.data(), 6);
+                const auto count = bridge::Read<std::uint32_t>(header.data(), 8);
+                if (count > bridge::kMostImuSamples)
+                {
+                    std::cerr << "[Bridge] not an IMU message; closing" << std::endl;
+                    break;
+                }
+                samples.resize(count * bridge::kImuSampleBytes);
+                if (!ReadAll(fd, samples.data(), samples.size()))
+                    break;
+                if (options.inertial)
+                {
+                    for (std::uint32_t i = 0; i < count; ++i)
+                        imu.Push(pair, bridge::ParseImuSample(samples.data() + i * bridge::kImuSampleBytes));
+                }
+                continue;
+            }
+            if (!ReadAll(fd, header.data() + bridge::kPrefixBytes, header.size() - bridge::kPrefixBytes))
+                break;
+            Frame frame;
+            if (!bridge::ParseHeader(header.data(), frame.header))
+            {
+                std::cerr << "[Bridge] not a stereo stream header; closing" << std::endl;
+                break;
+            }
+            const auto& h = frame.header;
+            frame.left.create(static_cast<int>(h.height), static_cast<int>(h.width), CV_8UC1);
+            frame.right.create(static_cast<int>(h.height), static_cast<int>(h.width), CV_8UC1);
+            if (!ReadAll(fd, frame.left.data, h.eye_bytes) || !ReadAll(fd, frame.right.data, h.eye_bytes))
+                break;
+            if (h.name == options.track)
+            {
+                queue.Push(std::move(frame));
+                continue;
+            }
+            if (!dense)
+                continue;
+            auto found = sensors.find(h.pair_id);
+            if (found == sensors.end())
+            {
+                const int sensor = static_cast<int>(sensors.size()) + 1;
+                const bool used = sensor < dense->GetNumSensors() && dense->UsesStereo(sensor);
+                found = sensors.emplace(h.pair_id, used ? sensor : -1).first;
+                std::cout << "[Bridge] pair " << h.name << (used ? " feeds dense sensor " + std::to_string(sensor + 1)
+                                                                   : std::string(" is not used"))
+                          << std::endl;
+            }
+            if (found->second > 0)
+                dense->PushStereo(frame.left, frame.right, 1e-9 * static_cast<double>(h.sim_time_ns), found->second);
+        }
+        close(fd);
+        if (!gStop)
+            std::cout << "[Bridge] the stream closed" << std::endl;
+        if (options.exit_on_end)
+            break;
+    }
+    ended = true;
+}
+
+// The newest tracked pose of base_link in ORB-SLAM3's world, for the ahead log's thread.
+struct LatestPose {
+    std::mutex mutex;
+    bool valid = false;
+    double t = 0;
+    Sophus::SE3f base;
+    std::uint64_t sim_time_ns = 0;
+    std::uint32_t epoch = 0;
+    // Whether the poses sent are in ORB-SLAM3's world itself, which they are once it is turned to gravity
+    bool upright = false;
+    // Whether the vehicle has come far enough in the current map for it to hold more than one
+    // view's depth: standing still every keyframe repeats the first one's errors, and ORB-SLAM3
+    // begins an inertial map again every few seconds until it has moved
+    bool travelled = false;
+};
+
+// The map round the vehicle, `hz` times a second, to where the poses go: a window of columns in
+// the map frame with the ground from the dense cloud and the levels the occupancy grid knows and
+// holds occupied (StereoStream.h). Only once the IMU is initialised: the map frame is ORB-SLAM3's
+// world then, upright, and a column of it is a column of the grid's voxels.
+void SendWindows(double hz, int minHits, ORB_SLAM3::DenseMapping* dense, LatestPose& latest, int fd, const addrinfo* to,
+                 const std::string& logPath)
+{
+    std::ofstream log;
+    if (!logPath.empty())
+        log.open(logPath, std::ios::binary);
+    std::vector<std::uint8_t> everyHit;
+    std::vector<std::uint32_t> logged;
+    constexpr float kCell = 0.2f, kBelow = 1.2f, kBin = 0.05f;
+    constexpr int kColumns = 120, kLevels = 30;
+    const float level = dense->GetOccupancyVoxelSize();
+    const int sub = std::max(1, static_cast<int>(std::lround(kCell / level)));
+    const int bins = static_cast<int>(std::lround(kLevels * level / kBin));
+    const int voxels = kColumns * sub;
+    std::vector<std::uint8_t> states, histogram(static_cast<std::size_t>(kColumns) * kColumns * bins);
+    std::vector<std::uint16_t> points(static_cast<std::size_t>(kColumns) * kColumns);
+    std::vector<float> cloud;
+    std::vector<std::uint8_t> datagram;
+    std::uint32_t seq = 0;
+    std::uint64_t sent = 0;
+    auto next = std::chrono::steady_clock::now();
+    while (!gStop)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        if (std::chrono::steady_clock::now() < next)
+            continue;
+        bridge::WindowHeader h;
+        Eigen::Vector3f at;
+        {
+            std::lock_guard<std::mutex> lock(latest.mutex);
+            if (!latest.valid || !latest.upright || !latest.travelled || latest.sim_time_ns == sent)
+                continue;
+            at = latest.base.translation();
+            h.sim_time_ns = latest.sim_time_ns;
+            h.epoch = latest.epoch;
+        }
+        sent = h.sim_time_ns;
+        next = std::chrono::steady_clock::now() + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                                      std::chrono::duration<double>(1.0 / hz));
+        const Eigen::Vector3f origin((std::floor(at.x() / kCell) - kColumns / 2) * kCell,
+                                     (std::floor(at.y() / kCell) - kColumns / 2) * kCell,
+                                     std::floor((at.z() - kBelow) / level) * level);
+        const Eigen::Vector3f top = origin + Eigen::Vector3f(kColumns * kCell, kColumns * kCell, kLevels * level);
+        dense->GetOccupancyBox(origin + Eigen::Vector3f::Constant(0.5f * level), voxels, voxels, kLevels, states, minHits);
+        if (log.is_open())
+        {
+            dense->GetOccupancyBox(origin + Eigen::Vector3f::Constant(0.5f * level), voxels, voxels, kLevels, everyHit, 1);
+            logged.assign(static_cast<std::size_t>(kColumns) * kColumns * 2, 0);
+        }
+        dense->GetCloudInBox(origin, top, cloud);
+        std::fill(histogram.begin(), histogram.end(), 0);
+        std::fill(points.begin(), points.end(), 0);
+        for (std::size_t n = 0; n + 2 < cloud.size(); n += 3)
+        {
+            const int i = static_cast<int>((cloud[n] - origin.x()) / kCell);
+            const int j = static_cast<int>((cloud[n + 1] - origin.y()) / kCell);
+            const int k = static_cast<int>((cloud[n + 2] - origin.z()) / kBin);
+            if (i < 0 || i >= kColumns || j < 0 || j >= kColumns || k < 0 || k >= bins)
+                continue;
+            const std::size_t column = static_cast<std::size_t>(i) * kColumns + j;
+            std::uint8_t& bin = histogram[column * bins + k];
+            if (bin != 255)
+                ++bin;
+            if (points[column] != 65535)
+                ++points[column];
+        }
+
+        h.seq = seq++;
+        h.levels = kLevels;
+        h.origin = {origin.x(), origin.y(), origin.z()};
+        h.cell_m = kCell;
+        h.level_m = level;
+        h.columns_x = h.columns_y = kColumns;
+        const int rowsEach = static_cast<int>((bridge::kMostWindowBytes - bridge::kWindowHeaderBytes)
+                                              / (bridge::kColumnBytes * kColumns));
+        h.chunks = static_cast<std::uint16_t>((kColumns + rowsEach - 1) / rowsEach);
+        for (int first = 0; first < kColumns; first += rowsEach)
+        {
+            h.chunk = static_cast<std::uint16_t>(first / rowsEach);
+            h.first_row = static_cast<std::uint16_t>(first);
+            h.rows = static_cast<std::uint16_t>(std::min(rowsEach, kColumns - first));
+            datagram.assign(bridge::kWindowHeaderBytes + bridge::kColumnBytes * h.rows * kColumns, 0);
+            bridge::PackWindowHeader(h, datagram.data());
+            std::uint8_t* out = datagram.data() + bridge::kWindowHeaderBytes;
+            for (int i = first; i < first + h.rows; ++i)
+            {
+                for (int j = 0; j < kColumns; ++j, out += bridge::kColumnBytes)
+                {
+                    bridge::Column c;
+                    const std::size_t column = static_cast<std::size_t>(i) * kColumns + j;
+                    c.points = points[column];
+                    c.ground_mm = bridge::GroundOf(histogram.data() + column * bins, static_cast<std::size_t>(bins), kBin);
+                    for (int a = 0; a < sub; ++a)
+                    {
+                        for (int b = 0; b < sub; ++b)
+                        {
+                            const std::uint8_t* voxel =
+                                states.data() + (static_cast<std::size_t>(i * sub + a) * voxels + (j * sub + b)) * kLevels;
+                            for (int k = 0; k < kLevels; ++k)
+                            {
+                                if (voxel[k] != static_cast<std::uint8_t>(dense_mapping::Occupancy::Unknown))
+                                    c.known |= 1u << k;
+                                if (voxel[k] == static_cast<std::uint8_t>(dense_mapping::Occupancy::Occupied))
+                                    c.occupied |= 1u << k;
+                            }
+                        }
+                    }
+                    if (log.is_open())
+                    {
+                        std::uint32_t any = 0;
+                        for (int a = 0; a < sub; ++a)
+                            for (int b = 0; b < sub; ++b)
+                                for (int k = 0; k < kLevels; ++k)
+                                    if (everyHit[(static_cast<std::size_t>(i * sub + a) * voxels + (j * sub + b)) * kLevels + k]
+                                        == static_cast<std::uint8_t>(dense_mapping::Occupancy::Occupied))
+                                        any |= 1u << k;
+                        logged[column * 2] = c.occupied;
+                        logged[column * 2 + 1] = any;
+                    }
+                    bridge::PackColumn(c, out);
+                }
+            }
+            sendto(fd, datagram.data(), datagram.size(), 0, to->ai_addr, to->ai_addrlen);
+        }
+        if (log.is_open())
+        {
+            const float where[5] = {origin.x(), origin.y(), origin.z(), kCell, level};
+            log.write(reinterpret_cast<const char*>(&h.sim_time_ns), sizeof(h.sim_time_ns));
+            log.write(reinterpret_cast<const char*>(&h.epoch), sizeof(h.epoch));
+            log.write(reinterpret_cast<const char*>(where), sizeof(where));
+            log.write(reinterpret_cast<const char*>(logged.data()),
+                      static_cast<std::streamsize>(logged.size() * sizeof(std::uint32_t)));
+            log.flush();
+        }
+    }
+}
+
+// Twice a second, the occupancy grid's columns in a window round the vehicle, in base_link's
+// axes: for each column whether any voxel of it is known, and its lowest and highest occupied
+// level (the layout is in bridge/README.md).
+void LogAhead(const std::string& path, ORB_SLAM3::DenseMapping* dense, LatestPose& latest)
+{
+    constexpr float kCell = 0.2f, kBack = 2.0f, kHalfWidth = 6.0f, kBelow = 1.2f;
+    constexpr int kForwardCells = 70, kAcrossCells = 60, kLevels = 30;
+    std::ofstream out(path + "/ahead.bin", std::ios::binary);
+    std::ofstream cloudOut(path + "/ahead_cloud.bin", std::ios::binary);
+    std::vector<float> cloud;
+    std::vector<std::uint16_t> counts16(kForwardCells * kAcrossCells);
+    std::vector<float> lowestZ(kForwardCells * kAcrossCells);
+    int snapshot = 0;
+    const float level = dense->GetOccupancyVoxelSize();
+    std::vector<std::uint8_t> cells(3 * kForwardCells * kAcrossCells);
+    double written = -1;
+    while (!gStop)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        double t;
+        Sophus::SE3f base;
+        {
+            std::lock_guard<std::mutex> lock(latest.mutex);
+            if (!latest.valid || latest.t - written < 0.5)
+                continue;
+            t = latest.t;
+            base = latest.base;
+        }
+        written = t;
+        for (int i = 0; i < kForwardCells; ++i)
+        {
+            for (int j = 0; j < kAcrossCells; ++j)
+            {
+                std::uint8_t known = 0, lowest = 255, highest = 255;
+                for (int k = 0; k < kLevels; ++k)
+                {
+                    const Eigen::Vector3f inBase((i + 0.5f) * kCell - kBack, (j + 0.5f) * kCell - kHalfWidth,
+                                                 (k + 0.5f) * level - kBelow);
+                    const auto state = dense->QueryOccupancy(base * inBase);
+                    if (state == dense_mapping::Occupancy::Unknown)
+                        continue;
+                    known = 1;
+                    if (state == dense_mapping::Occupancy::Occupied)
+                    {
+                        if (lowest == 255)
+                            lowest = static_cast<std::uint8_t>(k);
+                        highest = static_cast<std::uint8_t>(k);
+                    }
+                }
+                std::uint8_t* cell = cells.data() + 3 * (i * kAcrossCells + j);
+                cell[0] = known;
+                cell[1] = lowest;
+                cell[2] = highest;
+            }
+        }
+        const Eigen::Vector3f p = base.translation();
+        const Eigen::Quaternionf q = base.unit_quaternion();
+        const float pose[7] = {p.x(), p.y(), p.z(), q.x(), q.y(), q.z(), q.w()};
+        const float shape[5] = {kCell, kBack, kHalfWidth, kBelow, level};
+        const std::int32_t counts[3] = {kForwardCells, kAcrossCells, kLevels};
+        out.write(reinterpret_cast<const char*>(&t), sizeof(t));
+        out.write(reinterpret_cast<const char*>(pose), sizeof(pose));
+        out.write(reinterpret_cast<const char*>(shape), sizeof(shape));
+        out.write(reinterpret_cast<const char*>(counts), sizeof(counts));
+        out.write(reinterpret_cast<const char*>(cells.data()), static_cast<std::streamsize>(cells.size()));
+        out.flush();
+
+        if (snapshot++ % 4 != 0)
+            continue;
+        dense->GetCloud(cloud);
+        std::fill(counts16.begin(), counts16.end(), 0);
+        std::fill(lowestZ.begin(), lowestZ.end(), std::numeric_limits<float>::quiet_NaN());
+        const Sophus::SE3f toBase = base.inverse();
+        const float top = kLevels * level - kBelow;
+        for (std::size_t n = 0; n + 2 < cloud.size(); n += 3)
+        {
+            const Eigen::Vector3f b = toBase * Eigen::Vector3f(cloud[n], cloud[n + 1], cloud[n + 2]);
+            const int i = static_cast<int>(std::floor((b.x() + kBack) / kCell));
+            const int j = static_cast<int>(std::floor((b.y() + kHalfWidth) / kCell));
+            if (i < 0 || i >= kForwardCells || j < 0 || j >= kAcrossCells || b.z() < -kBelow || b.z() >= top)
+                continue;
+            const std::size_t at = static_cast<std::size_t>(i * kAcrossCells + j);
+            if (counts16[at] != 65535)
+                ++counts16[at];
+            if (!(lowestZ[at] <= b.z()))
+                lowestZ[at] = b.z();
+        }
+        cloudOut.write(reinterpret_cast<const char*>(&t), sizeof(t));
+        cloudOut.write(reinterpret_cast<const char*>(pose), sizeof(pose));
+        cloudOut.write(reinterpret_cast<const char*>(shape), sizeof(shape));
+        cloudOut.write(reinterpret_cast<const char*>(counts), sizeof(counts));
+        cloudOut.write(reinterpret_cast<const char*>(counts16.data()),
+                       static_cast<std::streamsize>(counts16.size() * sizeof(std::uint16_t)));
+        cloudOut.write(reinterpret_cast<const char*>(lowestZ.data()),
+                       static_cast<std::streamsize>(lowestZ.size() * sizeof(float)));
+        cloudOut.flush();
+    }
+}
+
+Sophus::SE3f EyeInBase(const bridge::PairHeader& h)
+{
+    const Eigen::Quaternionf q(h.rotation[3], h.rotation[0], h.rotation[1], h.rotation[2]);
+    return Sophus::SE3f(q.normalized(), Eigen::Vector3f(h.translation[0], h.translation[1], h.translation[2]));
+}
+
+} // namespace
+
+int main(int argc, char** argv)
+{
+    Options options;
+    if (!Parse(argc, argv, options))
+    {
+        Usage();
+        return 1;
+    }
+    std::signal(SIGINT, OnSignal);
+    std::signal(SIGTERM, OnSignal);
+
+    addrinfo* outInfo = nullptr;
+    if (!Resolve(options.out, SOCK_DGRAM, &outInfo))
+    {
+        std::cerr << "[Bridge] cannot resolve " << options.out << std::endl;
+        return 1;
+    }
+    const int outFd = socket(outInfo->ai_family, outInfo->ai_socktype, outInfo->ai_protocol);
+
+    std::ofstream tum;
+    if (!options.log_dir.empty())
+    {
+        tum.open(options.log_dir + "/vslam.tum");
+        tum << std::fixed;
+    }
+
+    ORB_SLAM3::System slam(options.vocabulary, options.settings,
+                           options.inertial ? ORB_SLAM3::System::IMU_STEREO : ORB_SLAM3::System::STEREO,
+                           options.viewer);
+    ORB_SLAM3::DenseMapping* dense = slam.GetDenseMapper();
+
+    FrameQueue queue(options.every_frame);
+    std::atomic<bool> ended{false};
+    ImuBuffer imu;
+    std::thread reader(ReadStream, std::cref(options), dense, std::ref(queue), std::ref(imu), std::ref(ended));
+
+    LatestPose latest;
+    std::thread ahead;
+    if (options.ahead_log && dense && dense->HasOccupancy() && !options.log_dir.empty())
+        ahead = std::thread(LogAhead, options.log_dir, dense, std::ref(latest));
+
+    std::thread windows;
+    if (options.map_hz > 0 && dense && dense->HasOccupancy() && outFd >= 0)
+        windows = std::thread(SendWindows, options.map_hz, options.map_min_hits, dense, std::ref(latest), outFd, outInfo,
+                              options.window_log && !options.log_dir.empty() ? options.log_dir + "/windows.bin" : std::string());
+
+    std::uint64_t tracked = 0, valid = 0;
+    std::uint32_t epoch = 0;
+    bool begun = false, imuInitialised = false;
+    bool mapPlaced = false, mapTravelled = false;
+    Eigen::Vector3f mapBegan = Eigen::Vector3f::Zero();
+    std::uint64_t imuSamples = 0, framesWithoutImu = 0;
+    unsigned long mapId = 0, originKf = 0;
+    double trackMsSum = 0;
+    auto lastReport = std::chrono::steady_clock::now();
+    std::uint64_t reportedAt = 0;
+    Frame frame;
+    while (!gStop && !slam.isShutDown())
+    {
+        if (!queue.Pop(frame))
+        {
+            if (ended)
+                break;
+            continue;
+        }
+        const auto& h = frame.header;
+        const double t = 1e-9 * static_cast<double>(h.sim_time_ns);
+        const auto started = std::chrono::steady_clock::now();
+        std::vector<ORB_SLAM3::IMU::Point> since;
+        if (options.inertial)
+        {
+            since = imu.Take(h.pair_id, t);
+            imuSamples += since.size();
+            if (since.empty() && tracked > 0)
+                ++framesWithoutImu;
+        }
+        const Sophus::SE3f Tcw = slam.TrackStereo(frame.left, frame.right, t, since);
+        const float trackMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - started).count();
+        ++tracked;
+        trackMsSum += trackMs;
+
+        bridge::Pose pose;
+        pose.state = static_cast<std::int16_t>(slam.GetTrackingState());
+        pose.tick = h.tick;
+        pose.sim_time_ns = h.sim_time_ns;
+        pose.seq = h.seq;
+        pose.track_ms = trackMs;
+        pose.dropped = queue.Dropped();
+        if (ORB_SLAM3::Map* map = slam.GetAtlas()->GetCurrentMap())
+        {
+            pose.map_id = static_cast<std::uint32_t>(map->GetId());
+            pose.keyframes = static_cast<std::uint32_t>(map->KeyFramesInMap());
+            const bool tracking = pose.state == ORB_SLAM3::Tracking::OK || pose.state == ORB_SLAM3::Tracking::OK_KLT;
+            const bool initialised = options.inertial && map->isImuInitialized();
+            if (tracking && (!begun || map->GetId() != mapId || map->GetInitKFid() != originKf ||
+                             initialised != imuInitialised))
+            {
+                if (begun)
+                    ++epoch;
+                if (!begun || map->GetId() != mapId || map->GetInitKFid() != originKf)
+                    mapPlaced = mapTravelled = false;
+                begun = true;
+                mapId = map->GetId();
+                originKf = map->GetInitKFid();
+                imuInitialised = initialised;
+            }
+            if (initialised)
+                pose.flags |= bridge::kImuInitialised;
+        }
+        pose.epoch = epoch;
+        if (slam.MapChanged())
+            pose.flags |= bridge::kMapChanged;
+        if (pose.state == ORB_SLAM3::Tracking::OK || pose.state == ORB_SLAM3::Tracking::OK_KLT)
+        {
+            const Sophus::SE3f eye = EyeInBase(h);
+            const Sophus::SE3f base =
+                (pose.flags & bridge::kImuInitialised) ? Tcw.inverse() * eye.inverse() : eye * Tcw.inverse() * eye.inverse();
+            const Eigen::Vector3f camera = Tcw.inverse().translation();
+            if (!mapPlaced)
+            {
+                mapPlaced = true;
+                mapBegan = camera;
+            }
+            if (pose.flags & bridge::kImuInitialised)
+                mapTravelled = mapTravelled || (camera - mapBegan).norm() >= options.map_after_m;
+            else
+                mapBegan = camera;
+            {
+                std::lock_guard<std::mutex> lock(latest.mutex);
+                latest.travelled = mapTravelled;
+                latest.valid = true;
+                latest.t = t;
+                latest.base = Tcw.inverse() * eye.inverse();
+                latest.sim_time_ns = h.sim_time_ns;
+                latest.epoch = pose.epoch;
+                latest.upright = (pose.flags & bridge::kImuInitialised) != 0;
+            }
+            const Eigen::Vector3f p = base.translation();
+            const Eigen::Quaternionf q = base.unit_quaternion();
+            pose.flags |= bridge::kPoseValid;
+            pose.position = {p.x(), p.y(), p.z()};
+            pose.orientation = {q.x(), q.y(), q.z(), q.w()};
+            ++valid;
+            if (tum.is_open())
+            {
+                tum << std::setprecision(6) << t << ' ' << std::setprecision(5) << p.x() << ' ' << p.y() << ' ' << p.z()
+                    << ' ' << std::setprecision(7) << q.x() << ' ' << q.y() << ' ' << q.z() << ' ' << q.w() << ' '
+                    << pose.epoch << '\n';
+            }
+        }
+        const auto packed = bridge::PackPose(pose);
+        if (outFd >= 0)
+            sendto(outFd, packed.data(), packed.size(), 0, outInfo->ai_addr, outInfo->ai_addrlen);
+
+        const auto now = std::chrono::steady_clock::now();
+        if (now - lastReport > std::chrono::seconds(5))
+        {
+            const double seconds = std::chrono::duration<double>(now - lastReport).count();
+            std::cout << "[Bridge] t " << std::fixed << std::setprecision(1) << t << " s, "
+                      << static_cast<double>(tracked - reportedAt) / seconds << " frames/s, state " << pose.state
+                      << ", map " << pose.map_id << " (frame " << pose.epoch << ") with " << pose.keyframes
+                      << " keyframes, tracking "
+                      << trackMsSum / static_cast<double>(tracked) << " ms mean, " << pose.dropped << " skipped";
+            if (options.inertial)
+            {
+                std::cout << ", IMU " << (imuInitialised ? "initialised, " : "not initialised, ")
+                          << static_cast<double>(imuSamples) / static_cast<double>(tracked) << " samples a frame, "
+                          << framesWithoutImu << " frames without";
+            }
+            std::cout << std::endl;
+            lastReport = now;
+            reportedAt = tracked;
+        }
+    }
+
+    gStop = true;
+    reader.join();
+    if (ahead.joinable())
+        ahead.join();
+    if (windows.joinable())
+        windows.join();
+    std::cout << "[Bridge] " << tracked << " frames tracked, " << valid << " with a pose, " << queue.Dropped()
+              << " skipped, the map frame begun again " << epoch << " times" << std::endl;
+    if (!slam.isShutDown())
+        slam.Shutdown();
+    if (outFd >= 0)
+        close(outFd);
+    freeaddrinfo(outInfo);
+    return 0;
+}
