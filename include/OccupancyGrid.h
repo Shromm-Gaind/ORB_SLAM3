@@ -92,8 +92,10 @@ public:
     // voxel that fewer scans than that have hit is given as Free: a stereo
     // depth far off strews single hits along its ray, and what a planner
     // may not drive through is what several looks agree on.
+    // With `counts`, each voxel's hits and misses as well, two to a voxel
+    // in the same order.
     void box(const Eigen::Vector3f& lo, int nx, int ny, int nz, std::vector<std::uint8_t>& states,
-             int min_hits = 1) const;
+             int min_hits = 1, std::vector<std::uint16_t>* counts = nullptr) const;
 
     // Occupancy probability in [0, 1] of the voxel containing p, or a
     // negative value if the voxel is unknown.

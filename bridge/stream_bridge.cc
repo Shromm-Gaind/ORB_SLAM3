@@ -74,8 +74,10 @@ struct Options {
     bool inertial = false;
     bool ahead_log = false;
     bool window_log = false;
+    bool counts_log = false;
     double map_hz = 2.0;
     int map_min_hits = 3;
+    double map_fine_m = 0.1;
     double map_after_m = 2.0;
 };
 
@@ -92,9 +94,12 @@ void Usage()
                  "  --inertial           stereo-inertial: track with the tracked pair's IMU samples too\n"
                  "  --map-hz rate        how often the map round the vehicle goes out with the poses (2); 0 never\n"
                  "  --map-after-m d      and only once the vehicle is this far from where the current map began (2)\n"
+                 "  --map-fine-m m       a second window of columns this size about the vehicle after each, for the planner's search (0.1; 0 for none)\n"
                  "  --map-min-hits n     a voxel is occupied in that map once this many keyframes have hit it (3)\n"
                  "  --window-log         with --log-dir, write windows.bin: each map window sent, its columns' occupied\n"
                  "                       levels as sent and as every hit has them (bridge/README.md)\n"
+                 "  --counts-log         with --log-dir, write counts.bin: each finer window's voxels, how many keyframes\n"
+                 "                       hit each and how many saw through it (bridge/README.md)\n"
                  "  --ahead-log          with --log-dir, write ahead.bin and ahead_cloud.bin: what the occupancy grid\n"
                  "                       and the dense cloud know of each column round the vehicle (bridge/README.md)\n";
 }
@@ -121,6 +126,8 @@ bool Parse(int argc, char** argv, Options& o)
         else if (a == "--inertial") o.inertial = true;
         else if (a == "--ahead-log") o.ahead_log = true;
         else if (a == "--window-log") o.window_log = true;
+        else if (a == "--counts-log") o.counts_log = true;
+        else if (a == "--map-fine-m") { std::string v; if (!value(v)) return false; o.map_fine_m = std::atof(v.c_str()); }
         else if (a == "--map-min-hits") { std::string v; if (!value(v)) return false; o.map_min_hits = std::atoi(v.c_str()); }
         else if (a == "--map-after-m") { std::string v; if (!value(v)) return false; o.map_after_m = std::atof(v.c_str()); }
         else if (a == "--map-hz") { std::string v; if (!value(v)) return false; o.map_hz = std::atof(v.c_str()); }
@@ -370,20 +377,22 @@ struct LatestPose {
 // the map frame with the ground from the dense cloud and the levels the occupancy grid knows and
 // holds occupied (StereoStream.h). Only once the IMU is initialised: the map frame is ORB-SLAM3's
 // world then, upright, and a column of it is a column of the grid's voxels.
-void SendWindows(double hz, int minHits, ORB_SLAM3::DenseMapping* dense, LatestPose& latest, int fd, const addrinfo* to,
-                 const std::string& logPath)
+void SendWindows(double hz, int minHits, float fine, ORB_SLAM3::DenseMapping* dense, LatestPose& latest, int fd, const addrinfo* to,
+                 const std::string& logPath, const std::string& countsPath)
 {
-    std::ofstream log;
+    std::ofstream log, countsLog;
     if (!logPath.empty())
         log.open(logPath, std::ios::binary);
+    if (!countsPath.empty())
+        countsLog.open(countsPath, std::ios::binary);
+    std::vector<std::uint16_t> counts;
+    std::vector<std::uint8_t> narrow;
     std::vector<std::uint8_t> everyHit;
     std::vector<std::uint32_t> logged;
-    constexpr float kCell = 0.2f, kBelow = 1.2f, kBin = 0.05f;
+    constexpr float kCoarse = 0.2f, kBelow = 1.2f, kBin = 0.05f;
     constexpr int kColumns = 120, kLevels = 30;
     const float level = dense->GetOccupancyVoxelSize();
-    const int sub = std::max(1, static_cast<int>(std::lround(kCell / level)));
     const int bins = static_cast<int>(std::lround(kLevels * level / kBin));
-    const int voxels = kColumns * sub;
     std::vector<std::uint8_t> states, histogram(static_cast<std::size_t>(kColumns) * kColumns * bins);
     std::vector<std::uint16_t> points(static_cast<std::size_t>(kColumns) * kColumns);
     std::vector<float> cloud;
@@ -409,100 +418,123 @@ void SendWindows(double hz, int minHits, ORB_SLAM3::DenseMapping* dense, LatestP
         sent = h.sim_time_ns;
         next = std::chrono::steady_clock::now() + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                                                       std::chrono::duration<double>(1.0 / hz));
-        const Eigen::Vector3f origin((std::floor(at.x() / kCell) - kColumns / 2) * kCell,
-                                     (std::floor(at.y() / kCell) - kColumns / 2) * kCell,
-                                     std::floor((at.z() - kBelow) / level) * level);
-        const Eigen::Vector3f top = origin + Eigen::Vector3f(kColumns * kCell, kColumns * kCell, kLevels * level);
-        dense->GetOccupancyBox(origin + Eigen::Vector3f::Constant(0.5f * level), voxels, voxels, kLevels, states, minHits);
-        if (log.is_open())
+        for (const float cell : {kCoarse, fine})
         {
-            dense->GetOccupancyBox(origin + Eigen::Vector3f::Constant(0.5f * level), voxels, voxels, kLevels, everyHit, 1);
-            logged.assign(static_cast<std::size_t>(kColumns) * kColumns * 2, 0);
-        }
-        dense->GetCloudInBox(origin, top, cloud);
-        std::fill(histogram.begin(), histogram.end(), 0);
-        std::fill(points.begin(), points.end(), 0);
-        for (std::size_t n = 0; n + 2 < cloud.size(); n += 3)
-        {
-            const int i = static_cast<int>((cloud[n] - origin.x()) / kCell);
-            const int j = static_cast<int>((cloud[n + 1] - origin.y()) / kCell);
-            const int k = static_cast<int>((cloud[n + 2] - origin.z()) / kBin);
-            if (i < 0 || i >= kColumns || j < 0 || j >= kColumns || k < 0 || k >= bins)
+            if (cell < level)
                 continue;
-            const std::size_t column = static_cast<std::size_t>(i) * kColumns + j;
-            std::uint8_t& bin = histogram[column * bins + k];
-            if (bin != 255)
-                ++bin;
-            if (points[column] != 65535)
-                ++points[column];
-        }
-
-        h.seq = seq++;
-        h.levels = kLevels;
-        h.origin = {origin.x(), origin.y(), origin.z()};
-        h.cell_m = kCell;
-        h.level_m = level;
-        h.columns_x = h.columns_y = kColumns;
-        const int rowsEach = static_cast<int>((bridge::kMostWindowBytes - bridge::kWindowHeaderBytes)
-                                              / (bridge::kColumnBytes * kColumns));
-        h.chunks = static_cast<std::uint16_t>((kColumns + rowsEach - 1) / rowsEach);
-        for (int first = 0; first < kColumns; first += rowsEach)
-        {
-            h.chunk = static_cast<std::uint16_t>(first / rowsEach);
-            h.first_row = static_cast<std::uint16_t>(first);
-            h.rows = static_cast<std::uint16_t>(std::min(rowsEach, kColumns - first));
-            datagram.assign(bridge::kWindowHeaderBytes + bridge::kColumnBytes * h.rows * kColumns, 0);
-            bridge::PackWindowHeader(h, datagram.data());
-            std::uint8_t* out = datagram.data() + bridge::kWindowHeaderBytes;
-            for (int i = first; i < first + h.rows; ++i)
+            const bool logging = log.is_open() && cell == kCoarse;
+            const int sub = std::max(1, static_cast<int>(std::lround(cell / level)));
+            const int voxels = kColumns * sub;
+            const Eigen::Vector3f origin((std::floor(at.x() / cell) - kColumns / 2) * cell,
+                                         (std::floor(at.y() / cell) - kColumns / 2) * cell,
+                                         std::floor((at.z() - kBelow) / level) * level);
+            const Eigen::Vector3f top = origin + Eigen::Vector3f(kColumns * cell, kColumns * cell, kLevels * level);
+            const bool counting = countsLog.is_open() && cell != kCoarse;
+            dense->GetOccupancyBox(origin + Eigen::Vector3f::Constant(0.5f * level), voxels, voxels, kLevels, states, minHits,
+                                   counting ? &counts : nullptr);
+            if (counting)
             {
-                for (int j = 0; j < kColumns; ++j, out += bridge::kColumnBytes)
+                narrow.resize(counts.size());
+                for (std::size_t n = 0; n < counts.size(); ++n)
+                    narrow[n] = static_cast<std::uint8_t>(std::min<std::uint16_t>(counts[n], 255));
+                const std::uint32_t sizes[3] = {h.epoch, static_cast<std::uint32_t>(voxels), static_cast<std::uint32_t>(kLevels)};
+                const float where[4] = {origin.x(), origin.y(), origin.z(), level};
+                countsLog.write(reinterpret_cast<const char*>(&h.sim_time_ns), sizeof(h.sim_time_ns));
+                countsLog.write(reinterpret_cast<const char*>(sizes), sizeof(sizes));
+                countsLog.write(reinterpret_cast<const char*>(where), sizeof(where));
+                countsLog.write(reinterpret_cast<const char*>(narrow.data()), static_cast<std::streamsize>(narrow.size()));
+                countsLog.flush();
+            }
+            if (logging)
+            {
+                dense->GetOccupancyBox(origin + Eigen::Vector3f::Constant(0.5f * level), voxels, voxels, kLevels, everyHit, 1);
+                logged.assign(static_cast<std::size_t>(kColumns) * kColumns * 2, 0);
+            }
+            dense->GetCloudInBox(origin, top, cloud);
+            std::fill(histogram.begin(), histogram.end(), 0);
+            std::fill(points.begin(), points.end(), 0);
+            for (std::size_t n = 0; n + 2 < cloud.size(); n += 3)
+            {
+                const int i = static_cast<int>((cloud[n] - origin.x()) / cell);
+                const int j = static_cast<int>((cloud[n + 1] - origin.y()) / cell);
+                const int k = static_cast<int>((cloud[n + 2] - origin.z()) / kBin);
+                if (i < 0 || i >= kColumns || j < 0 || j >= kColumns || k < 0 || k >= bins)
+                    continue;
+                const std::size_t column = static_cast<std::size_t>(i) * kColumns + j;
+                std::uint8_t& bin = histogram[column * bins + k];
+                if (bin != 255)
+                    ++bin;
+                if (points[column] != 65535)
+                    ++points[column];
+            }
+
+            h.seq = seq++;
+            h.levels = kLevels;
+            h.origin = {origin.x(), origin.y(), origin.z()};
+            h.cell_m = cell;
+            h.level_m = level;
+            h.columns_x = h.columns_y = kColumns;
+            const int rowsEach = static_cast<int>((bridge::kMostWindowBytes - bridge::kWindowHeaderBytes)
+                                                  / (bridge::kColumnBytes * kColumns));
+            h.chunks = static_cast<std::uint16_t>((kColumns + rowsEach - 1) / rowsEach);
+            for (int first = 0; first < kColumns; first += rowsEach)
+            {
+                h.chunk = static_cast<std::uint16_t>(first / rowsEach);
+                h.first_row = static_cast<std::uint16_t>(first);
+                h.rows = static_cast<std::uint16_t>(std::min(rowsEach, kColumns - first));
+                datagram.assign(bridge::kWindowHeaderBytes + bridge::kColumnBytes * h.rows * kColumns, 0);
+                bridge::PackWindowHeader(h, datagram.data());
+                std::uint8_t* out = datagram.data() + bridge::kWindowHeaderBytes;
+                for (int i = first; i < first + h.rows; ++i)
                 {
-                    bridge::Column c;
-                    const std::size_t column = static_cast<std::size_t>(i) * kColumns + j;
-                    c.points = points[column];
-                    c.ground_mm = bridge::GroundOf(histogram.data() + column * bins, static_cast<std::size_t>(bins), kBin);
-                    for (int a = 0; a < sub; ++a)
+                    for (int j = 0; j < kColumns; ++j, out += bridge::kColumnBytes)
                     {
-                        for (int b = 0; b < sub; ++b)
+                        bridge::Column c;
+                        const std::size_t column = static_cast<std::size_t>(i) * kColumns + j;
+                        c.points = points[column];
+                        c.ground_mm = bridge::GroundOf(histogram.data() + column * bins, static_cast<std::size_t>(bins), kBin);
+                        for (int a = 0; a < sub; ++a)
                         {
-                            const std::uint8_t* voxel =
-                                states.data() + (static_cast<std::size_t>(i * sub + a) * voxels + (j * sub + b)) * kLevels;
-                            for (int k = 0; k < kLevels; ++k)
+                            for (int b = 0; b < sub; ++b)
                             {
-                                if (voxel[k] != static_cast<std::uint8_t>(dense_mapping::Occupancy::Unknown))
-                                    c.known |= 1u << k;
-                                if (voxel[k] == static_cast<std::uint8_t>(dense_mapping::Occupancy::Occupied))
-                                    c.occupied |= 1u << k;
+                                const std::uint8_t* voxel =
+                                    states.data() + (static_cast<std::size_t>(i * sub + a) * voxels + (j * sub + b)) * kLevels;
+                                for (int k = 0; k < kLevels; ++k)
+                                {
+                                    if (voxel[k] != static_cast<std::uint8_t>(dense_mapping::Occupancy::Unknown))
+                                        c.known |= 1u << k;
+                                    if (voxel[k] == static_cast<std::uint8_t>(dense_mapping::Occupancy::Occupied))
+                                        c.occupied |= 1u << k;
+                                }
                             }
                         }
+                        if (logging)
+                        {
+                            std::uint32_t any = 0;
+                            for (int a = 0; a < sub; ++a)
+                                for (int b = 0; b < sub; ++b)
+                                    for (int k = 0; k < kLevels; ++k)
+                                        if (everyHit[(static_cast<std::size_t>(i * sub + a) * voxels + (j * sub + b)) * kLevels + k]
+                                            == static_cast<std::uint8_t>(dense_mapping::Occupancy::Occupied))
+                                            any |= 1u << k;
+                            logged[column * 2] = c.occupied;
+                            logged[column * 2 + 1] = any;
+                        }
+                        bridge::PackColumn(c, out);
                     }
-                    if (log.is_open())
-                    {
-                        std::uint32_t any = 0;
-                        for (int a = 0; a < sub; ++a)
-                            for (int b = 0; b < sub; ++b)
-                                for (int k = 0; k < kLevels; ++k)
-                                    if (everyHit[(static_cast<std::size_t>(i * sub + a) * voxels + (j * sub + b)) * kLevels + k]
-                                        == static_cast<std::uint8_t>(dense_mapping::Occupancy::Occupied))
-                                        any |= 1u << k;
-                        logged[column * 2] = c.occupied;
-                        logged[column * 2 + 1] = any;
-                    }
-                    bridge::PackColumn(c, out);
                 }
+                sendto(fd, datagram.data(), datagram.size(), 0, to->ai_addr, to->ai_addrlen);
             }
-            sendto(fd, datagram.data(), datagram.size(), 0, to->ai_addr, to->ai_addrlen);
-        }
-        if (log.is_open())
-        {
-            const float where[5] = {origin.x(), origin.y(), origin.z(), kCell, level};
-            log.write(reinterpret_cast<const char*>(&h.sim_time_ns), sizeof(h.sim_time_ns));
-            log.write(reinterpret_cast<const char*>(&h.epoch), sizeof(h.epoch));
-            log.write(reinterpret_cast<const char*>(where), sizeof(where));
-            log.write(reinterpret_cast<const char*>(logged.data()),
-                      static_cast<std::streamsize>(logged.size() * sizeof(std::uint32_t)));
-            log.flush();
+            if (logging)
+            {
+                const float where[5] = {origin.x(), origin.y(), origin.z(), cell, level};
+                log.write(reinterpret_cast<const char*>(&h.sim_time_ns), sizeof(h.sim_time_ns));
+                log.write(reinterpret_cast<const char*>(&h.epoch), sizeof(h.epoch));
+                log.write(reinterpret_cast<const char*>(where), sizeof(where));
+                log.write(reinterpret_cast<const char*>(logged.data()),
+                          static_cast<std::streamsize>(logged.size() * sizeof(std::uint32_t)));
+                log.flush();
+            }
         }
     }
 }
@@ -657,8 +689,9 @@ int main(int argc, char** argv)
 
     std::thread windows;
     if (options.map_hz > 0 && dense && dense->HasOccupancy() && outFd >= 0)
-        windows = std::thread(SendWindows, options.map_hz, options.map_min_hits, dense, std::ref(latest), outFd, outInfo,
-                              options.window_log && !options.log_dir.empty() ? options.log_dir + "/windows.bin" : std::string());
+        windows = std::thread(SendWindows, options.map_hz, options.map_min_hits, static_cast<float>(options.map_fine_m), dense, std::ref(latest), outFd, outInfo,
+                              options.window_log && !options.log_dir.empty() ? options.log_dir + "/windows.bin" : std::string(),
+                              options.counts_log && !options.log_dir.empty() ? options.log_dir + "/counts.bin" : std::string());
 
     std::uint64_t tracked = 0, valid = 0;
     std::uint32_t epoch = 0;

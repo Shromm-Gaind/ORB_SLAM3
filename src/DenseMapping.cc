@@ -917,11 +917,21 @@ dense_mapping::Occupancy DenseMapping::QueryOccupancy(const Eigen::Vector3f& pWo
 void DenseMapping::GetOccupancyBox(const Eigen::Vector3f& lo, int nx, int ny, int nz, std::vector<std::uint8_t>& states,
                                    int minHits)
 {
+    GetOccupancyBox(lo, nx, ny, nz, states, minHits, nullptr);
+}
+
+void DenseMapping::GetOccupancyBox(const Eigen::Vector3f& lo, int nx, int ny, int nz, std::vector<std::uint8_t>& states,
+                                   int minHits, std::vector<std::uint16_t>* counts)
+{
     const std::unique_lock<std::mutex> lock = LockForRead();
     if (const dense_mapping::OccupancyGrid* grid = mMap.occupancy())
-        grid->box(lo, nx, ny, nz, states, minHits);
-    else
-        states.assign(static_cast<std::size_t>(std::max(0, nx)) * std::max(0, ny) * std::max(0, nz), 0);
+    {
+        grid->box(lo, nx, ny, nz, states, minHits, counts);
+        return;
+    }
+    states.assign(static_cast<std::size_t>(std::max(0, nx)) * std::max(0, ny) * std::max(0, nz), 0);
+    if (counts)
+        counts->assign(states.size() * 2, 0);
 }
 
 bool DenseMapping::SaveOccupancyPLY(const std::string& path)

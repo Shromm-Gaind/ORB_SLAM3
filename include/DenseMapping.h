@@ -191,6 +191,8 @@ public:
     // minHits above 1, an occupied voxel fewer scans than that have hit is
     // given as Free.
     void GetOccupancyBox(const Eigen::Vector3f& lo, int nx, int ny, int nz, std::vector<std::uint8_t>& states,
+                         int minHits, std::vector<std::uint16_t>* counts);
+    void GetOccupancyBox(const Eigen::Vector3f& lo, int nx, int ny, int nz, std::vector<std::uint8_t>& states,
                          int minHits = 1);
 
     float GetOccupancyVoxelSize() const { return mCfg.occ_voxel_size_m; }

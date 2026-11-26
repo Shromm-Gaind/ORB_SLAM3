@@ -24,6 +24,8 @@ orbslam3_bridge Vocabulary/ORBvoc.txt ros2/orbslam3/config/stereo-inertial/orbsl
 | `--map-hz rate` | 2 | How often the map round the vehicle goes out with the poses (below); 0 never |
 | `--map-after-m d` | 2 | ... and only once the vehicle is this far from where the current map's IMU initialised: standing still, every keyframe repeats the first one's depth errors, and ORB-SLAM3 begins an inertial map again every few seconds until the vehicle has moved |
 | `--map-min-hits n` | 3 | A voxel counts as occupied in that map once this many keyframes have hit it |
+| `--map-fine-m m` | 0.1 | After each window, a second of 120 columns this size about the vehicle (12 m at 0.1 m), for a planner that searches finer than the map's 0.2 m columns; no finer than the occupancy grid's voxels, and 0 for none |
+| `--counts-log` | off | With `--log-dir`, write `counts.bin`: for each finer window, a 36-byte header (time in ns as u64; epoch, voxels a side and levels as u32; the corner's x, y, z and the voxel size as f32) and then, for every voxel with z innermost, how many keyframes hit it and how many saw through it, a byte each, at most 255 |
 | `--ahead-log` | off | With `--log-dir`, write `ahead.bin` and `ahead_cloud.bin`: what the occupancy grid and the dense cloud know round the vehicle (below) |
 | `--inertial` | off | Stereo-inertial (`System::IMU_STEREO`): each frame is tracked with the tracked pair's IMU samples since the frame before |
 

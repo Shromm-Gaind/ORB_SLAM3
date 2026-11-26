@@ -324,12 +324,14 @@ Occupancy OccupancyGrid::query(const Eigen::Vector3f& p) const
 }
 
 void OccupancyGrid::box(const Eigen::Vector3f& lo, int nx, int ny, int nz, std::vector<std::uint8_t>& states,
-                        int min_hits) const
+                        int min_hits, std::vector<std::uint16_t>* counts) const
 {
     nx = std::max(0, nx);
     ny = std::max(0, ny);
     nz = std::max(0, nz);
     states.assign(static_cast<std::size_t>(nx) * ny * nz, static_cast<std::uint8_t>(Occupancy::Unknown));
+    if (counts)
+        counts->assign(states.size() * 2, 0);
     const Eigen::Vector3f g = lo * inv_voxel_;
     if (!finite_voxel(g))
         return;
@@ -363,6 +365,11 @@ void OccupancyGrid::box(const Eigen::Vector3f& lo, int nx, int ny, int nz, std::
                 if (state == Occupancy::Occupied && static_cast<int>(c.hits) < min_hits)
                     state = Occupancy::Free;
                 states[at] = static_cast<std::uint8_t>(state);
+                if (counts)
+                {
+                    (*counts)[2 * at] = static_cast<std::uint16_t>(std::min<std::uint32_t>(c.hits, 65535u));
+                    (*counts)[2 * at + 1] = static_cast<std::uint16_t>(std::min<std::uint32_t>(c.misses, 65535u));
+                }
             }
 }
 
