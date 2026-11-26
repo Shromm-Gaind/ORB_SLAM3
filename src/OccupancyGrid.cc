@@ -74,7 +74,9 @@ OccupancyGrid::OccupancyGrid(const DenseConfig& cfg)
     : voxel_(std::max(cfg.occ_voxel_size_m, 1e-3f)), inv_voxel_(1.0f / voxel_),
       ray_stride_(std::max(1, cfg.occ_ray_stride)), l_hit_(prob_to_log_odds(cfg.occ_prob_hit)),
       l_miss_(prob_to_log_odds(cfg.occ_prob_miss)), l_min_(prob_to_log_odds(cfg.occ_prob_min)),
-      l_max_(prob_to_log_odds(cfg.occ_prob_max)), l_occ_(prob_to_log_odds(cfg.occ_threshold))
+      l_max_(prob_to_log_odds(cfg.occ_prob_max)), l_occ_(prob_to_log_odds(cfg.occ_threshold)),
+      surface_margin_(std::max(0.0f, cfg.occ_surface_margin)),
+      disparity_margin_px_(std::max(0.0f, cfg.occ_disparity_margin_px))
 {
     // A hit must raise the odds and a miss must lower them, whatever was configured.
     l_hit_ = std::max(l_hit_, 1e-3f);
@@ -189,9 +191,47 @@ void OccupancyGrid::apply(const DepthFrame& f, const Pose& Twc, int sign)
                 vote(static_cast<int>(std::floor(g.x())), static_cast<int>(std::floor(g.y())),
                      static_cast<int>(std::floor(g.z())), /*hit=*/true, sign);
 
+    // How far along the ray through (r, c), as a fraction of it, the ray
+    // is still clear of what it ends on: the surface margin from the plane
+    // through its endpoint and its neighbours', and the disparity margin
+    // in depth.
+    auto clear_until = [&](int r, int c, const Eigen::Vector3f& end) -> float {
+        float until = 1.0f;
+        if (disparity_margin_px_ > 0.0f && f.fb > 0.0f)
+        {
+            const float z = static_cast<float>(f.depth_mm[static_cast<std::size_t>(r) * f.width + c]) * 0.001f;
+            until = 1.0f - disparity_margin_px_ * z / f.fb;
+        }
+        if (surface_margin_ > 0.0f)
+        {
+            Eigen::Vector3f a, b, across, down;
+            const bool left = c > 0 && endpoint(r, c - 1, a);
+            const bool right = c + 1 < f.width && endpoint(r, c + 1, b);
+            if (left || right)
+            {
+                across = (right ? b : end) - (left ? a : end);
+                const bool up = r > 0 && endpoint(r - 1, c, a);
+                const bool below = r + 1 < f.height && endpoint(r + 1, c, b);
+                if (up || below)
+                {
+                    down = (below ? b : end) - (up ? a : end);
+                    const Eigen::Vector3f normal = across.cross(down);
+                    const float length = normal.norm();
+                    if (length > 1e-6f)
+                    {
+                        const float approach = std::fabs((end - origin).dot(normal)) / length;
+                        until = std::min(until, approach > surface_margin_ ? 1.0f - surface_margin_ / approach : 0.0f);
+                    }
+                }
+            }
+        }
+        return until;
+    };
+
     // ---- Pass 2: a subset of rays marks the voxels they cross free ----
-    // 3-D DDA (Amanatides & Woo) from the camera centre to the endpoint,
-    // stopping before the endpoint's own voxel.
+    // 3-D DDA (Amanatides & Woo) from the camera centre towards the
+    // endpoint, stopping before the endpoint's own voxel, and before the
+    // first voxel the ray leaves beyond where it is clear of the surface.
     const int start = ray_stride_ / 2;
     for (int r = start; r < f.height; r += ray_stride_)
     {
@@ -199,6 +239,7 @@ void OccupancyGrid::apply(const DepthFrame& f, const Pose& Twc, int sign)
         {
             if (!endpoint(r, c, g))
                 continue;
+            const float until = clear_until(r, c, g);
 
             int idx[3], end[3], step[3];
             float t_max[3], t_delta[3];
@@ -231,8 +272,10 @@ void OccupancyGrid::apply(const DepthFrame& f, const Pose& Twc, int sign)
 
             while (remaining-- > 0 && !(idx[0] == end[0] && idx[1] == end[1] && idx[2] == end[2]))
             {
-                vote(idx[0], idx[1], idx[2], /*hit=*/false, sign);
                 const int a = (t_max[0] < t_max[1]) ? (t_max[0] < t_max[2] ? 0 : 2) : (t_max[1] < t_max[2] ? 1 : 2);
+                if (until < 1.0f && t_max[a] > until)
+                    break;
+                vote(idx[0], idx[1], idx[2], /*hit=*/false, sign);
                 if (t_max[a] > 1.0f)
                     break; // the ray has reached its endpoint
                 idx[a] += step[a];
@@ -278,6 +321,49 @@ Occupancy OccupancyGrid::query(const Eigen::Vector3f& p) const
     const Cell* c = find_cell(static_cast<int>(std::floor(g.x())), static_cast<int>(std::floor(g.y())),
                               static_cast<int>(std::floor(g.z())));
     return c ? classify(*c) : Occupancy::Unknown;
+}
+
+void OccupancyGrid::box(const Eigen::Vector3f& lo, int nx, int ny, int nz, std::vector<std::uint8_t>& states,
+                        int min_hits) const
+{
+    nx = std::max(0, nx);
+    ny = std::max(0, ny);
+    nz = std::max(0, nz);
+    states.assign(static_cast<std::size_t>(nx) * ny * nz, static_cast<std::uint8_t>(Occupancy::Unknown));
+    const Eigen::Vector3f g = lo * inv_voxel_;
+    if (!finite_voxel(g))
+        return;
+    const int x0 = static_cast<int>(std::floor(g.x())), y0 = static_cast<int>(std::floor(g.y())),
+              z0 = static_cast<int>(std::floor(g.z()));
+    const int mask = kBlockSide - 1;
+    std::uint64_t held = 0;
+    const Block* block = nullptr;
+    bool holding = false;
+    std::size_t at = 0;
+    for (int i = 0; i < nx; ++i)
+        for (int j = 0; j < ny; ++j)
+            for (int k = 0; k < nz; ++k, ++at)
+            {
+                const int ix = x0 + i, iy = y0 + j, iz = z0 + k;
+                std::uint64_t key;
+                if (!pack_block(ix >> kBlockBits, iy >> kBlockBits, iz >> kBlockBits, key))
+                    continue;
+                if (!holding || key != held)
+                {
+                    holding = true;
+                    held = key;
+                    const auto it = blocks_.find(key);
+                    block = it == blocks_.end() ? nullptr : &it->second;
+                }
+                if (!block)
+                    continue;
+                const int local = ((ix & mask) << (2 * kBlockBits)) | ((iy & mask) << kBlockBits) | (iz & mask);
+                const Cell& c = block->cells[static_cast<std::size_t>(local)];
+                Occupancy state = classify(c);
+                if (state == Occupancy::Occupied && static_cast<int>(c.hits) < min_hits)
+                    state = Occupancy::Free;
+                states[at] = static_cast<std::uint8_t>(state);
+            }
 }
 
 float OccupancyGrid::probability(const Eigen::Vector3f& p) const

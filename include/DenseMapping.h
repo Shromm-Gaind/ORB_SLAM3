@@ -160,6 +160,10 @@ public:
     // ones), for display; GetOccupancy takes it too.
     std::size_t GetCloud(std::vector<float>& xyz, std::uint64_t* revision = nullptr, std::uint32_t keepOneIn = 1);
 
+    // The dense cloud's points inside the box lo <= p < hi of the ORB-SLAM3
+    // world frame, as x,y,z triples. Returns the number of points.
+    std::size_t GetCloudInBox(const Eigen::Vector3f& lo, const Eigen::Vector3f& hi, std::vector<float>& xyz);
+
     // Changes whenever the cloud does; lets a publisher skip unchanged maps.
     std::uint64_t GetRevision();
 
@@ -180,6 +184,14 @@ public:
     // State of the voxel containing a point given in the ORB-SLAM3 world
     // frame. Unknown when the grid is off or the voxel was never observed.
     dense_mapping::Occupancy QueryOccupancy(const Eigen::Vector3f& pWorld);
+
+    // The states of a box of the grid's voxels, nx by ny by nz from the
+    // voxel that contains `lo` (ORB-SLAM3 world frame), as Occupancy
+    // values with z innermost: states[(ix * ny + iy) * nz + iz]. With
+    // minHits above 1, an occupied voxel fewer scans than that have hit is
+    // given as Free.
+    void GetOccupancyBox(const Eigen::Vector3f& lo, int nx, int ny, int nz, std::vector<std::uint8_t>& states,
+                         int minHits = 1);
 
     float GetOccupancyVoxelSize() const { return mCfg.occ_voxel_size_m; }
     bool SaveOccupancyPLY(const std::string& path);

@@ -434,6 +434,11 @@ namespace ORB_SLAM3 {
         else{
             insertKFsWhenLost_ = true;
         }
+
+        readParameter<int>(fSettings,"IMU.fastInit",found,false);
+        if(found){
+            fastInit_ = readParameter<int>(fSettings,"IMU.fastInit",found,false) != 0;
+        }
     }
 
     void Settings::readRGBD(cv::FileStorage& fSettings) {

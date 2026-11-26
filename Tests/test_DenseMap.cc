@@ -659,3 +659,33 @@ TEST(VoxelTable, MatchesUnorderedMapUnderRandomChurn)
     EXPECT_TRUE(table.empty());
     EXPECT_EQ(table.find(5), nullptr);
 }
+
+TEST(DenseMap, ExtractBoxReturnsTheVoxelsWhoseCentreIsInside)
+{
+    DenseConfig cfg;
+    cfg.decimation = 4;
+    DenseMap m(cfg);
+    ASSERT_TRUE(m.insert_keyframe(1, makePose(0.3f, -0.2f, 0.1f, 20.0f), frameOf(wavyDepth(3), cfg)));
+    const Eigen::Vector3f lo(-0.5f, -0.4f, 1.8f), hi(0.7f, 0.3f, 2.9f);
+    const float v = cfg.voxel_size_m;
+    std::vector<std::array<float, 3>> expected;
+    for (const auto& p: sortedPoints(m))
+    {
+        bool inside = true;
+        for (int a = 0; a < 3; ++a)
+        {
+            const float centre = (std::floor(p[static_cast<std::size_t>(a)] / v) + 0.5f) * v;
+            inside = inside && centre >= lo[a] && centre < hi[a];
+        }
+        if (inside)
+            expected.push_back(p);
+    }
+    std::vector<float> xyz;
+    ASSERT_EQ(m.extract_box(lo, hi, xyz), expected.size());
+    ASSERT_GT(expected.size(), 100u);
+    std::vector<std::array<float, 3>> got(xyz.size() / 3);
+    for (std::size_t i = 0; i < got.size(); ++i)
+        got[i] = {xyz[3 * i], xyz[3 * i + 1], xyz[3 * i + 2]};
+    std::sort(got.begin(), got.end());
+    EXPECT_EQ(got, expected);
+}

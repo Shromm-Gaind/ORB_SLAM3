@@ -42,6 +42,14 @@
 // As in OctoMap, one scan votes at most once per voxel, and "occupied"
 // wins over "free" within the same scan.
 //
+// A ray frees only what it passed clear of: it stops a margin short of the
+// surface it ends on (DenseConfig::occ_surface_margin) and of its depth's
+// uncertainty (occ_disparity_margin_px). A camera half a metre above the
+// ground sees ground 6 m away at 5 degrees, where the rows of a decimated
+// image land most of a metre apart; each ray runs inside the ground's own
+// layer of voxels for the last metre before it lands, and without the
+// margin frees the ground that the next keyframe's rays will not hit.
+//
 // Storage is a hash map of 8x8x8 voxel blocks, so a ray walks mostly
 // through contiguous memory and pays one hash lookup per block crossed.
 //
@@ -77,6 +85,15 @@ public:
 
     // State of the voxel containing world point p.
     Occupancy query(const Eigen::Vector3f& p) const;
+
+    // The states of a box of voxels, nx by ny by nz from the voxel that
+    // contains `lo`, as bytes (the Occupancy values) with z innermost:
+    // states[(ix * ny + iy) * nz + iz]. With min_hits above 1 an occupied
+    // voxel that fewer scans than that have hit is given as Free: a stereo
+    // depth far off strews single hits along its ray, and what a planner
+    // may not drive through is what several looks agree on.
+    void box(const Eigen::Vector3f& lo, int nx, int ny, int nz, std::vector<std::uint8_t>& states,
+             int min_hits = 1) const;
 
     // Occupancy probability in [0, 1] of the voxel containing p, or a
     // negative value if the voxel is unknown.
@@ -122,6 +139,8 @@ private:
     float inv_voxel_;
     int ray_stride_;
     float l_hit_, l_miss_, l_min_, l_max_, l_occ_;
+    float surface_margin_;      // voxels
+    float disparity_margin_px_;
 
     std::unordered_map<std::uint64_t, Block> blocks_;
     std::uint32_t op_id_ = 0;

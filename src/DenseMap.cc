@@ -401,6 +401,39 @@ std::size_t DenseMap::extract_points(std::vector<float>& xyz, std::uint32_t keep
     return xyz.size() / 3;
 }
 
+std::size_t DenseMap::extract_box(const Eigen::Vector3f& lo, const Eigen::Vector3f& hi, std::vector<float>& xyz) const
+{
+    xyz.clear();
+    const std::uint32_t min_n = static_cast<std::uint32_t>(std::max(1, cfg_.min_voxel_points));
+    const float voxel = cfg_.voxel_size_m;
+    const float half = 0.5f * voxel;
+    int first[3], last[3];
+    for (int a = 0; a < 3; ++a)
+    {
+        first[a] = static_cast<int>(std::ceil(lo[a] * inv_voxel_ - 0.5f));
+        last[a] = static_cast<int>(std::ceil(hi[a] * inv_voxel_ - 0.5f));
+    }
+    const auto inside = [&](std::uint64_t key) {
+        int ix, iy, iz;
+        unpack_key(key, ix, iy, iz);
+        return ix >= first[0] && ix < last[0] && iy >= first[1] && iy < last[1] && iz >= first[2] && iz < last[2];
+    };
+    voxels_.for_each(inside, [&](std::uint64_t key, const Voxel& vx) {
+        if (vx.n < min_n || !(vx.sw > 0.0))
+            return;
+        int ix, iy, iz;
+        unpack_key(key, ix, iy, iz);
+        const double inv_w = 1.0 / vx.sw;
+        const float ox = std::min(half, std::max(-half, static_cast<float>(vx.sx * inv_w)));
+        const float oy = std::min(half, std::max(-half, static_cast<float>(vx.sy * inv_w)));
+        const float oz = std::min(half, std::max(-half, static_cast<float>(vx.sz * inv_w)));
+        xyz.push_back((static_cast<float>(ix) + 0.5f) * voxel + ox);
+        xyz.push_back((static_cast<float>(iy) + 0.5f) * voxel + oy);
+        xyz.push_back((static_cast<float>(iz) + 0.5f) * voxel + oz);
+    });
+    return xyz.size() / 3;
+}
+
 bool DenseMap::save_ply(const std::string& path) const
 {
     std::vector<float> xyz;

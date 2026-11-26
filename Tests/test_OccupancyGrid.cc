@@ -262,6 +262,127 @@ TEST(OccupancyGrid, RayStrideThinsFreeSpaceButNotSurfaces)
 
 // ------------------------------------------------------------ reversibility
 
+// Level ground 0.5 m below a camera that looks along it (y is down), as far as `reach`.
+std::vector<float> groundDepth(float height, float reach)
+{
+    std::vector<float> d = flatDepth(0.0f);
+    for (int v = 0; v < kH; ++v)
+    {
+        const float yn = (static_cast<float>(v) - kK.cy) / kK.fy;
+        const float z = yn > 0.0f ? height / yn : 0.0f;
+        if (z > 0.0f && z <= reach)
+            for (int u = 0; u < kW; ++u)
+                d[static_cast<std::size_t>(v) * kW + u] = z;
+    }
+    return d;
+}
+
+// The share of the ground's columns between `from` and `to` ahead of the first of ten
+// keyframes, each 0.3 m on from the last, that hold an occupied voxel at the ground.
+float groundKept(DenseConfig cfg, float from, float to, float* freeAbove = nullptr)
+{
+    cfg.decimation = 4;
+    cfg.max_depth_m = 16.0f;
+    OccupancyGrid g(cfg);
+    const DepthFrame frame = frameOf(groundDepth(0.5f, 16.0f), cfg);
+    for (int k = 0; k < 10; ++k)
+        g.apply(frame, makePose(0.0f, 0.0f, 0.3f * static_cast<float>(k)), +1);
+    int columns = 0, kept = 0, clear = 0;
+    for (float z = from; z < to; z += 0.1f)
+        for (float x = -0.45f; x < 0.5f; x += 0.1f)
+        {
+            ++columns;
+            kept += g.query({x, 0.45f, z}) == Occupancy::Occupied || g.query({x, 0.55f, z}) == Occupancy::Occupied;
+            clear += g.query({x, 0.25f, z}) == Occupancy::Free;
+        }
+    if (freeAbove)
+        *freeAbove = static_cast<float>(clear) / static_cast<float>(columns);
+    return static_cast<float>(kept) / static_cast<float>(columns);
+}
+
+TEST(OccupancyGrid, RaysThatSkimTheGroundDoNotFreeIt)
+{
+    DenseConfig skimmed = occConfig();
+    skimmed.occ_ray_stride = 2;
+    skimmed.occ_surface_margin = 0.0f;
+    skimmed.occ_disparity_margin_px = 0.0f;
+    const float withoutMargin = groundKept(skimmed, 5.0f, 8.0f);
+    EXPECT_LT(withoutMargin, 0.7f);
+
+    DenseConfig kept = occConfig();
+    kept.occ_ray_stride = 2;
+    float freeAbove = 0.0f;
+    const float withMargin = groundKept(kept, 5.0f, 8.0f, &freeAbove);
+    EXPECT_GT(withMargin, 0.95f);
+    EXPECT_GT(freeAbove, 0.95f);
+    std::printf("ground kept 5-8 m ahead: %.2f without the margin, %.2f with; free 0.2 m above it: %.2f\n",
+                withoutMargin, withMargin, freeAbove);
+}
+
+TEST(OccupancyGrid, ARayStopsItsSurfaceMarginShortOfAWallItMeetsSquarely)
+{
+    DenseConfig cfg = occConfig();
+    cfg.decimation = 4;
+    OccupancyGrid g(cfg);
+    g.apply(frameOf(flatDepth(2.55f), cfg), Pose::Identity(), +1);
+    EXPECT_EQ(g.query({0.05f, 0.05f, 2.55f}), Occupancy::Occupied);
+    EXPECT_EQ(g.query({0.05f, 0.05f, 2.45f}), Occupancy::Unknown);
+    EXPECT_EQ(g.query({0.05f, 0.05f, 2.25f}), Occupancy::Free);
+    EXPECT_EQ(g.query({0.05f, 0.05f, 0.55f}), Occupancy::Free);
+}
+
+TEST(OccupancyGrid, ARayStopsShortByItsDepthUncertainty)
+{
+    DenseConfig cfg = occConfig();
+    cfg.decimation = 4;
+    cfg.max_depth_m = 16.0f;
+    cfg.occ_surface_margin = 0.0f;
+    cfg.occ_disparity_margin_px = 1.0f;
+    OccupancyGrid g(cfg);
+    DepthFrame frame = frameOf(flatDepth(8.05f), cfg);
+    frame.fb = 16.0f;
+    g.apply(frame, Pose::Identity(), +1);
+    EXPECT_EQ(g.query({0.05f, 0.05f, 8.05f}), Occupancy::Occupied);
+    EXPECT_EQ(g.query({0.05f, 0.05f, 6.05f}), Occupancy::Unknown);
+    EXPECT_EQ(g.query({0.05f, 0.05f, 3.85f}), Occupancy::Free);
+}
+
+TEST(OccupancyGrid, BoxGivesTheSameStatesAsQueryVoxelByVoxel)
+{
+    DenseConfig cfg = occConfig();
+    cfg.decimation = 4;
+    OccupancyGrid g(cfg);
+    g.apply(frameOf(wavyDepth(5), cfg), makePose(0.2f, -0.1f, 0.0f, 15.0f), +1);
+    const Eigen::Vector3f lo(-1.23f, -0.87f, 1.51f);
+    const int nx = 21, ny = 13, nz = 19;
+    std::vector<std::uint8_t> states;
+    g.box(lo, nx, ny, nz, states);
+    ASSERT_EQ(states.size(), static_cast<std::size_t>(nx * ny * nz));
+    int occupied = 0, free = 0;
+    for (int i = 0; i < nx; ++i)
+        for (int j = 0; j < ny; ++j)
+            for (int k = 0; k < nz; ++k)
+            {
+                const Eigen::Vector3f p = (lo / 0.1f).array().floor().matrix() * 0.1f
+                                          + Eigen::Vector3f(i + 0.5f, j + 0.5f, k + 0.5f) * 0.1f;
+                const Occupancy expected = g.query(p);
+                ASSERT_EQ(states[static_cast<std::size_t>((i * ny + j) * nz + k)], static_cast<std::uint8_t>(expected));
+                occupied += expected == Occupancy::Occupied;
+                free += expected == Occupancy::Free;
+            }
+    EXPECT_GT(occupied, 20);
+    EXPECT_GT(free, 200);
+
+    std::vector<std::uint8_t> agreed;
+    g.box(lo, nx, ny, nz, agreed, 2);
+    EXPECT_EQ(std::count(agreed.begin(), agreed.end(), static_cast<std::uint8_t>(Occupancy::Occupied)), 0);
+    EXPECT_EQ(std::count(agreed.begin(), agreed.end(), static_cast<std::uint8_t>(Occupancy::Unknown)),
+              std::count(states.begin(), states.end(), static_cast<std::uint8_t>(Occupancy::Unknown)));
+    g.apply(frameOf(wavyDepth(5), cfg), makePose(0.2f, -0.1f, 0.0f, 15.0f), +1);
+    g.box(lo, nx, ny, nz, agreed, 2);
+    EXPECT_EQ(std::count(agreed.begin(), agreed.end(), static_cast<std::uint8_t>(Occupancy::Occupied)), occupied);
+}
+
 TEST(OccupancyGrid, AddThenRemoveLeavesNothing)
 {
     DenseConfig cfg = occConfig();

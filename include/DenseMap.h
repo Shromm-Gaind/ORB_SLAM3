@@ -83,6 +83,17 @@ struct DenseConfig {
     float occ_prob_min = 0.12f;  // clamping bounds
     float occ_prob_max = 0.97f;
     float occ_threshold = 0.50f; // a voxel is occupied when p > threshold
+    // A free-space ray stops short of the surface it ends on, so that it
+    // only frees voxels it passed clear of. Both are 0 = off.
+    // Clearance from the surface, in voxels: the ray stops where it comes
+    // within this of the plane through its endpoint and the endpoints of
+    // the pixels beside it. A ray that skims the ground crosses the
+    // ground's own voxels for metres before it lands, between the hits of
+    // the rows above and below; without this it votes them free.
+    float occ_surface_margin = 1.0f;
+    // Depth uncertainty, as pixels of disparity: the ray also stops this
+    // far short in depth, z^2 / fb each pixel (needs the sensor's baseline).
+    float occ_disparity_margin_px = 0.5f;
     std::string occ_save_path;   // PLY of occupied voxels written at shutdown; empty = do not save
 
     // ---- Thread layer (used by DenseMapping, ignored by DenseMap) ----
@@ -230,6 +241,11 @@ public:
     // many is returned, always the same ones, so the picture does not
     // flicker from one call to the next.
     std::size_t extract_points(std::vector<float>& xyz, std::uint32_t keep_one_in = 1) const;
+
+    // As extract_points, but only the voxels whose centre lies in the box
+    // lo <= p < hi (world coordinates). Walks the whole table, comparing
+    // voxel indices: its cost follows the map's size, not the box's.
+    std::size_t extract_box(const Eigen::Vector3f& lo, const Eigen::Vector3f& hi, std::vector<float>& xyz) const;
 
     // Write extract_points() as a binary little-endian PLY.
     bool save_ply(const std::string& path) const;

@@ -189,6 +189,8 @@ bool DenseMapping::LoadConfig(const std::string& strSettingsFile, dense_mapping:
         readOptional(fs, "DenseMapping.occProbMin", cfg.occ_prob_min);
         readOptional(fs, "DenseMapping.occProbMax", cfg.occ_prob_max);
         readOptional(fs, "DenseMapping.occThreshold", cfg.occ_threshold);
+        readOptional(fs, "DenseMapping.occSurfaceMargin", cfg.occ_surface_margin);
+        readOptional(fs, "DenseMapping.occDisparityMargin", cfg.occ_disparity_margin_px);
         cfg.occ_ray_stride = std::max(1, cfg.occ_ray_stride);
         cv::FileNode node = fs["DenseMapping.occSavePath"];
         if (!node.empty() && node.isString())
@@ -817,6 +819,12 @@ std::size_t DenseMapping::GetCloud(std::vector<float>& xyz, std::uint64_t* revis
     return mMap.extract_points(xyz, keepOneIn);
 }
 
+std::size_t DenseMapping::GetCloudInBox(const Eigen::Vector3f& lo, const Eigen::Vector3f& hi, std::vector<float>& xyz)
+{
+    const std::unique_lock<std::mutex> lock = LockForRead();
+    return mMap.extract_box(lo, hi, xyz);
+}
+
 std::uint64_t DenseMapping::GetRevision()
 {
     const std::unique_lock<std::mutex> lock = LockForRead();
@@ -904,6 +912,16 @@ dense_mapping::Occupancy DenseMapping::QueryOccupancy(const Eigen::Vector3f& pWo
 {
     const std::unique_lock<std::mutex> lock = LockForRead();
     return mMap.occupancy() ? mMap.occupancy()->query(pWorld) : dense_mapping::Occupancy::Unknown;
+}
+
+void DenseMapping::GetOccupancyBox(const Eigen::Vector3f& lo, int nx, int ny, int nz, std::vector<std::uint8_t>& states,
+                                   int minHits)
+{
+    const std::unique_lock<std::mutex> lock = LockForRead();
+    if (const dense_mapping::OccupancyGrid* grid = mMap.occupancy())
+        grid->box(lo, nx, ny, nz, states, minHits);
+    else
+        states.assign(static_cast<std::size_t>(std::max(0, nx)) * std::max(0, ny) * std::max(0, nz), 0);
 }
 
 bool DenseMapping::SaveOccupancyPLY(const std::string& path)
