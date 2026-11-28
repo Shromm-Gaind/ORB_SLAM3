@@ -50,6 +50,7 @@
 #ifndef DENSEMAPPING_H
 #define DENSEMAPPING_H
 
+#include <fstream>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -162,7 +163,8 @@ public:
 
     // The dense cloud's points inside the box lo <= p < hi of the ORB-SLAM3
     // world frame, as x,y,z triples. Returns the number of points.
-    std::size_t GetCloudInBox(const Eigen::Vector3f& lo, const Eigen::Vector3f& hi, std::vector<float>& xyz);
+    std::size_t GetCloudInBox(const Eigen::Vector3f& lo, const Eigen::Vector3f& hi, std::vector<float>& xyz,
+                              std::vector<float>* precision = nullptr);
 
     // Changes whenever the cloud does; lets a publisher skip unchanged maps.
     std::uint64_t GetRevision();
@@ -196,7 +198,13 @@ public:
                          int minHits = 1);
 
     float GetOccupancyVoxelSize() const { return mCfg.occ_voxel_size_m; }
+    float GetVoxelSize() const { return mCfg.voxel_size_m; }
     bool SaveOccupancyPLY(const std::string& path);
+
+    // Every scan from here on written to `path` as the map takes it or gives it back
+    // (DenseMap::log_scans), and `stamp` written between them.
+    void LogScans(const std::string& path);
+    void MarkScans(std::uint64_t stamp);
     const dense_mapping::DenseConfig& GetConfig() const { return mCfg; }
 
     // Stop the thread and wait for it. Called by System::Shutdown.
@@ -257,6 +265,7 @@ private:
     std::unique_lock<std::mutex> LockForRead();
     void LetReadersIn();
     dense_mapping::DenseMap mMap;
+    std::ofstream mScanLog;
     // Per keyframe, one bit per sensor: set once that sensor's depth has
     // been integrated or given up on.
     std::unordered_map<std::uint64_t, std::uint8_t> mResolved;

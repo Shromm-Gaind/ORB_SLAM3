@@ -26,6 +26,7 @@
 #define ORB_SLAM3_BRIDGE_STEREOSTREAM_H
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -170,11 +171,14 @@ inline std::array<std::uint8_t, kPoseBytes> PackPose(const Pose& p)
 
 // The map round the vehicle as a planner wants it (bridge/README.md): columns of the map frame,
 // each with the ground's height from the dense cloud and which of its levels the occupancy grid
-// knows and holds occupied. One window goes as several datagrams, whole rows of columns each.
+// knows and holds occupied, and the ground as a surface (GroundSurface.h) with what stands on it.
+// One window goes as several datagrams, whole rows of columns each.
 constexpr std::size_t kWindowHeaderBytes = 64;
-constexpr std::size_t kColumnBytes = 12;
+constexpr std::size_t kColumnBytes = 20;
 constexpr std::size_t kMostWindowBytes = 60000;
 constexpr std::int16_t kNoGround = -32768;
+constexpr std::uint16_t kNoDeviation = 65535;
+constexpr float kDeviationUnit = 1.0e-4f;
 
 struct WindowHeader {
     std::uint16_t chunk = 0, chunks = 0;
@@ -187,6 +191,9 @@ struct WindowHeader {
     float cell_m = 0, level_m = 0;
     std::uint16_t columns_x = 0, columns_y = 0;
     std::uint16_t first_row = 0, rows = 0; // the rows of columns (along x) in this datagram
+    // The surface's: the ground's standard deviation about it, m, and the share of the cloud's
+    // points in the window that are not ground.
+    float roughness_m = 0, share = 0;
 };
 
 struct Column {
@@ -194,7 +201,25 @@ struct Column {
     std::uint16_t points = 0;           // of the dense cloud in the column
     std::uint32_t known = 0;            // bit k: the grid has seen level k
     std::uint32_t occupied = 0;         // bit k: and holds it occupied
+    std::int16_t surface_mm = kNoGround;          // the surface above the origin's z
+    std::uint16_t surface_sd = kNoDeviation;      // its standard deviation, in kDeviationUnit
+    std::int16_t standing_mm = kNoGround;         // what stands in the column, above the surface
+    std::uint16_t standing_sd = kNoDeviation;     // its standard deviation, the surface's included
 };
+
+// A height in mm for a column, kNoGround when it has none or it does not fit.
+inline std::int16_t Millimetres(float m)
+{
+    const float mm = std::round(m * 1000.0f);
+    return std::isfinite(mm) && std::fabs(mm) < 32767.0f ? static_cast<std::int16_t>(mm) : kNoGround;
+}
+
+// A standard deviation for a column from a variance, kNoDeviation when it is beyond what fits.
+inline std::uint16_t Deviation(float variance)
+{
+    const float units = std::round(std::sqrt(variance) / kDeviationUnit);
+    return std::isfinite(units) && units < 65535.0f ? static_cast<std::uint16_t>(units) : kNoDeviation;
+}
 
 inline void PackWindowHeader(const WindowHeader& h, std::uint8_t* b)
 {
@@ -215,6 +240,8 @@ inline void PackWindowHeader(const WindowHeader& h, std::uint8_t* b)
     Write<std::uint16_t>(b, 54, h.columns_y);
     Write<std::uint16_t>(b, 56, h.first_row);
     Write<std::uint16_t>(b, 58, h.rows);
+    Write<float>(b, 20, h.roughness_m);
+    Write<float>(b, 60, h.share);
 }
 
 inline void PackColumn(const Column& c, std::uint8_t* b)
@@ -223,6 +250,10 @@ inline void PackColumn(const Column& c, std::uint8_t* b)
     Write<std::uint16_t>(b, 2, c.points);
     Write<std::uint32_t>(b, 4, c.known);
     Write<std::uint32_t>(b, 8, c.occupied);
+    Write<std::int16_t>(b, 12, c.surface_mm);
+    Write<std::uint16_t>(b, 14, c.surface_sd);
+    Write<std::int16_t>(b, 16, c.standing_mm);
+    Write<std::uint16_t>(b, 18, c.standing_sd);
 }
 
 // The ground of a column from the heights of the cloud's points in it, counted in bins from the

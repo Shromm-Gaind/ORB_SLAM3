@@ -24,8 +24,12 @@ orbslam3_bridge Vocabulary/ORBvoc.txt ros2/orbslam3/config/stereo-inertial/orbsl
 | `--map-hz rate` | 2 | How often the map round the vehicle goes out with the poses (below); 0 never |
 | `--map-after-m d` | 2 | ... and only once the vehicle is this far from where the current map's IMU initialised: standing still, every keyframe repeats the first one's depth errors, and ORB-SLAM3 begins an inertial map again every few seconds until the vehicle has moved |
 | `--map-min-hits n` | 3 | A voxel counts as occupied in that map once this many keyframes have hit it |
+| `--map-reach-m m` | 0.8 | The ground at a column is a plane through the ground this far about it: what the vehicle's footprint spans |
+| `--map-overhead-m m` | 1.0 | What stands in a column is looked for no higher than this above the ground: the vehicle's height |
+| `--map-disparity-sd px` | 0.5 | The stereo matcher's disparity error, one standard deviation |
 | `--map-fine-m m` | 0.1 | After each window, a second of 120 columns this size about the vehicle (12 m at 0.1 m), for a planner that searches finer than the map's 0.2 m columns; no finer than the occupancy grid's voxels, and 0 for none |
 | `--counts-log` | off | With `--log-dir`, write `counts.bin`: for each finer window, a 36-byte header (time in ns as u64; epoch, voxels a side and levels as u32; the corner's x, y, z and the voxel size as f32) and then, for every voxel with z innermost, how many keyframes hit it and how many saw through it, a byte each, at most 255 |
+| `--scan-log` | off | With `--log-dir` and `--counts-log`, write `scans.bin`: every depth scan as the map takes it or gives it back (`DenseMap::log_scans`), with each counted window's time between them. `occupancy_replay scans.bin counts.bin out.bin [min-hits] [name=value ...]` builds the occupancy grid again from it and writes each of those windows' voxels as `counts.bin` does, each voxel's state before its counts: what a change to the grid makes of a drive already driven. `surface_replay scans.bin counts.bin out.bin [name=value ...]` builds the whole dense map again and writes the ground surface fitted at each of those windows |
 | `--ahead-log` | off | With `--log-dir`, write `ahead.bin` and `ahead_cloud.bin`: what the occupancy grid and the dense cloud know round the vehicle (below) |
 | `--inertial` | off | Stereo-inertial (`System::IMU_STEREO`): each frame is tracked with the tracked pair's IMU samples since the frame before |
 
@@ -120,9 +124,10 @@ A window goes to `--out` as several UDP datagrams, whole rows of columns each, l
 | 44 | `2 × f32` | column size, level height, m |
 | 52 | `2 × u16` | columns along x, along y |
 | 56 | `2 × u16` | the first row of columns (along x) in this datagram, and how many |
-| 60 | | zero to 64 |
+| 20 | `f32` | the ground's roughness about the surface, one standard deviation, m |
+| 60 | `f32` | the share of the cloud's points in the window that are not ground |
 
-then 12 bytes a column, the columns along y within each row:
+then 20 bytes a column, the columns along y within each row:
 
 | Offset | Type | Field |
 |---|---|---|
@@ -130,6 +135,29 @@ then 12 bytes a column, the columns along y within each row:
 | 2 | `u16` | the cloud's points in the column |
 | 4 | `u32` | bit k: the grid has seen level k |
 | 8 | `u32` | bit k: and holds it occupied |
+| 12 | `i16` | the surface, mm above the origin's z; -32768 where there is none |
+| 14 | `u16` | its standard deviation, 0.1 mm; 65535 where there is none |
+| 16 | `i16` | what stands in the column, mm above the surface; -32768 for nothing |
+| 18 | `u16` | that height's standard deviation, the surface's included, 0.1 mm |
+
+A stereo matcher gives no depth nearer than its largest disparity is for. With a camera a hand above the
+ground, the vehicle nose down in a gully, the ground along the lowest pixels' rays is nearer than that, and the
+matcher gives a wrong, longer depth: 96% of such pixels landed more than 0.3 m under the ground, enough keyframes
+of them to pass for matter, and the ground the vehicle stood on then stood on that. A pixel whose ray meets a
+voxel `DenseMapping.occTooNearHits` scans have hit, nearer than `minDepth` and a voxel more, is dropped before
+its scan goes into the map.
+
+The surface (`GroundSurface`) is the ground as a continuous height with a variance at every column. Each
+point of the cloud in a voxel the occupancy grid holds occupied (one scan placed wrongly lays a sheet of
+points through the map, under the ground as often as over it) is taken to be either ground, off the surface by its own height error (from the stereo
+geometry of the looks that made it) and the ground's roughness, or something else anywhere in the window's
+height; the roughness and the share of points that are something else are learnt from the window, not set. The
+surface at a column is a plane through the ground within `--map-reach-m` of it, each column weighted by how
+well its points fix their height, so a column with no point of its own has the surface its neighbours give it
+and a larger variance, and one with nothing in reach has none. What stands in a column is the highest of its
+points no more than `--map-overhead-m` above the surface. From
+the two heights, their deviations, the roughness and the share a planner works out the chance that something
+in the column stands higher than its vehicle clears.
 
 `IMU.fastInit: 1` in the settings file lets ORB-SLAM3 begin its map while the vehicle stands still; without it a
 stereo-inertial map waits for the IMU to feel an acceleration, and a vehicle that waits for a pose before it

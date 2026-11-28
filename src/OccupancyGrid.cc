@@ -323,6 +323,22 @@ Occupancy OccupancyGrid::query(const Eigen::Vector3f& p) const
     return c ? classify(*c) : Occupancy::Unknown;
 }
 
+bool OccupancyGrid::matter_within(const Eigen::Vector3f& origin, const Eigen::Vector3f& direction, float reach_m, int min_hits) const
+{
+    const int steps = static_cast<int>(std::ceil(reach_m * inv_voxel_ * 2.0f));
+    for (int k = 0; k <= steps; ++k)
+    {
+        const Eigen::Vector3f g = (origin + direction * std::min(reach_m, 0.5f * voxel_ * static_cast<float>(k))) * inv_voxel_;
+        if (!finite_voxel(g))
+            return false;
+        const Cell* c = find_cell(static_cast<int>(std::floor(g.x())), static_cast<int>(std::floor(g.y())),
+                                  static_cast<int>(std::floor(g.z())));
+        if (c && c->hits >= min_hits && classify(*c) == Occupancy::Occupied)
+            return true;
+    }
+    return false;
+}
+
 void OccupancyGrid::box(const Eigen::Vector3f& lo, int nx, int ny, int nz, std::vector<std::uint8_t>& states,
                         int min_hits, std::vector<std::uint16_t>* counts) const
 {

@@ -86,6 +86,11 @@ public:
     // State of the voxel containing world point p.
     Occupancy query(const Eigen::Vector3f& p) const;
 
+    // Whether a voxel that `min_hits` scans have hit, and that is held
+    // occupied, lies on the ray from `origin` along `direction` (a unit
+    // vector) within `reach_m` of it.
+    bool matter_within(const Eigen::Vector3f& origin, const Eigen::Vector3f& direction, float reach_m, int min_hits) const;
+
     // The states of a box of voxels, nx by ny by nz from the voxel that
     // contains `lo`, as bytes (the Occupancy values) with z innermost:
     // states[(ix * ny + iy) * nz + iz]. With min_hits above 1 an occupied

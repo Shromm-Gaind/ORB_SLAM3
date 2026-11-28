@@ -190,6 +190,7 @@ bool DenseMapping::LoadConfig(const std::string& strSettingsFile, dense_mapping:
         readOptional(fs, "DenseMapping.occProbMax", cfg.occ_prob_max);
         readOptional(fs, "DenseMapping.occThreshold", cfg.occ_threshold);
         readOptional(fs, "DenseMapping.occSurfaceMargin", cfg.occ_surface_margin);
+        readOptional(fs, "DenseMapping.occTooNearHits", cfg.occ_too_near_hits);
         readOptional(fs, "DenseMapping.occDisparityMargin", cfg.occ_disparity_margin_px);
         cfg.occ_ray_stride = std::max(1, cfg.occ_ray_stride);
         cv::FileNode node = fs["DenseMapping.occSavePath"];
@@ -819,10 +820,11 @@ std::size_t DenseMapping::GetCloud(std::vector<float>& xyz, std::uint64_t* revis
     return mMap.extract_points(xyz, keepOneIn);
 }
 
-std::size_t DenseMapping::GetCloudInBox(const Eigen::Vector3f& lo, const Eigen::Vector3f& hi, std::vector<float>& xyz)
+std::size_t DenseMapping::GetCloudInBox(const Eigen::Vector3f& lo, const Eigen::Vector3f& hi, std::vector<float>& xyz,
+                                        std::vector<float>* precision)
 {
     const std::unique_lock<std::mutex> lock = LockForRead();
-    return mMap.extract_box(lo, hi, xyz);
+    return mMap.extract_box(lo, hi, xyz, precision);
 }
 
 std::uint64_t DenseMapping::GetRevision()
@@ -932,6 +934,19 @@ void DenseMapping::GetOccupancyBox(const Eigen::Vector3f& lo, int nx, int ny, in
     states.assign(static_cast<std::size_t>(std::max(0, nx)) * std::max(0, ny) * std::max(0, nz), 0);
     if (counts)
         counts->assign(states.size() * 2, 0);
+}
+
+void DenseMapping::LogScans(const std::string& path)
+{
+    const std::unique_lock<std::mutex> lock = LockForRead();
+    mScanLog.open(path, std::ios::binary);
+    mMap.log_scans(mScanLog.is_open() ? &mScanLog : nullptr);
+}
+
+void DenseMapping::MarkScans(std::uint64_t stamp)
+{
+    const std::unique_lock<std::mutex> lock = LockForRead();
+    mMap.mark_scans(stamp);
 }
 
 bool DenseMapping::SaveOccupancyPLY(const std::string& path)

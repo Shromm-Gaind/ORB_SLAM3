@@ -27,6 +27,10 @@ struct Voxel {
     // subtracted again when a keyframe is re-integrated.
     double sx = 0.0, sy = 0.0, sz = 0.0, sw = 0.0;
     std::uint32_t n = 0;
+    // How well the points fix the voxel's height: the sums of 1/variance of
+    // each point's height from its depth (for a disparity error of one pixel)
+    // and from the pixel it was seen in. See DenseMap::extract_box.
+    float depth_precision = 0.0f, pixel_precision = 0.0f;
 };
 
 class VoxelTable {

@@ -40,6 +40,7 @@
 #include <Eigen/Geometry>
 #include <cstddef>
 #include <cstdint>
+#include <iosfwd>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -91,6 +92,13 @@ struct DenseConfig {
     // ground's own voxels for metres before it lands, between the hits of
     // the rows above and below; without this it votes them free.
     float occ_surface_margin = 1.0f;
+    // A stereo matcher gives no depth nearer than its largest disparity is
+    // for: of ground nearer than that along a pixel's ray (the vehicle nose
+    // down in a gully, a camera a hand above the ground) it gives a wrong,
+    // longer one, and the point lands under the ground. A pixel is dropped
+    // when its ray meets a voxel this many scans have hit nearer than
+    // min_depth_m and a voxel more. 0 = off.
+    int occ_too_near_hits = 3;
     // Depth uncertainty, as pixels of disparity: the ray also stops this
     // far short in depth, z^2 / fb each pixel (needs the sensor's baseline).
     float occ_disparity_margin_px = 0.5f;
@@ -245,7 +253,14 @@ public:
     // As extract_points, but only the voxels whose centre lies in the box
     // lo <= p < hi (world coordinates). Walks the whole table, comparing
     // voxel indices: its cost follows the map's size, not the box's.
-    std::size_t extract_box(const Eigen::Vector3f& lo, const Eigen::Vector3f& hi, std::vector<float>& xyz) const;
+    // With `precision`, two numbers a point: the 1/variance (1/m^2) of its
+    // height from the depth of the points in the voxel, for a disparity error
+    // of one pixel, and from the extent of the pixels they were seen in, each
+    // the mean over those points. Looks at one thing share their errors (the
+    // matcher's bias at that range, the keyframes' poses), so that many of
+    // them fix a height no better than one.
+    std::size_t extract_box(const Eigen::Vector3f& lo, const Eigen::Vector3f& hi, std::vector<float>& xyz,
+                            std::vector<float>* precision = nullptr) const;
 
     // Write extract_points() as a binary little-endian PLY.
     bool save_ply(const std::string& path) const;
@@ -256,6 +271,20 @@ public:
     // same insert / update_pose / set_active / remove calls as the cloud.
     // nullptr when DenseConfig::occupancy is false.
     const OccupancyGrid* occupancy() const noexcept { return occ_.get(); }
+
+    // Every scan from here on written to `out` as it is added or removed, for the grids to be
+    // built again from: a byte 1, the sign, the frame's width, height, stride, offset and
+    // sensor (i32 each), fx, fy, cx, cy and fb, the sensor's pose as the rows of a 3x4, and the
+    // depths. mark_scans() writes a byte 2 and `stamp` between them. nullptr stops it.
+    void log_scans(std::ostream* out) noexcept { scan_log_ = out; }
+    void mark_scans(std::uint64_t stamp);
+    // The pixels of `frame`, seen from the sensor at Tws, that the matcher
+    // could not have measured (DenseConfig::occ_too_near_hits), taken out
+    // of it. Returns how many. Done to a scan before it first goes in.
+    std::size_t drop_too_near(DepthFrame& frame, const Pose& Tws) const;
+
+    // One scan of such a log added or removed again, outside any keyframe.
+    void replay_scan(const DepthFrame& f, const Pose& Tws, int sign) { apply_scan(f, Tws, sign); }
 
 private:
     struct Entry {
@@ -277,6 +306,7 @@ private:
     std::size_t num_scans_ = 0;
     std::uint64_t revision_ = 0;
     std::unique_ptr<OccupancyGrid> occ_;
+    std::ostream* scan_log_ = nullptr;
 };
 
 } // namespace dense_mapping

@@ -181,6 +181,7 @@ DenseMapping.occProbMax: 0.97
 DenseMapping.occThreshold: 0.50       # occupied when p > this
 DenseMapping.occSurfaceMargin: 1.0    # voxels: a free ray stops this clear of the surface it ends on (0 = off)
 DenseMapping.occDisparityMargin: 0.5  # px of disparity: ... and this far short in depth, z^2/fb each (0 = off)
+DenseMapping.occTooNearHits: 3        # a depth pixel is dropped when its ray meets a voxel this many scans have hit nearer than minDepth and a voxel: the matcher gives no depth that near, only a wrong longer one (0 = off)
 DenseMapping.occSavePath: "occupied_voxels.ply"   # written at shutdown; "" = do not save
 
 # Second depth camera fused into the same map. Sensor 1 is the camera SLAM tracks

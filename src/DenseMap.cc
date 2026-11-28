@@ -177,7 +177,8 @@ void DenseMap::apply_scan(const DepthFrame& f, const Pose& Tws, int sign)
             if (row[c] == 0)
                 continue;
             const float z = static_cast<float>(row[c]) * 0.001f;
-            const Eigen::Vector3f pw = R * Eigen::Vector3f(xn[static_cast<std::size_t>(c)] * z, yn * z, z) + t;
+            const Eigen::Vector3f ray = R * Eigen::Vector3f(xn[static_cast<std::size_t>(c)], yn, 1.0f);
+            const Eigen::Vector3f pw = ray * z + t;
 
             const float gx = std::floor(pw.x() * inv_voxel_);
             const float gy = std::floor(pw.y() * inv_voxel_);
@@ -203,9 +204,22 @@ void DenseMap::apply_scan(const DepthFrame& f, const Pose& Tws, int sign)
                 w = q * q;
             }
 
+            // The point's height is wrong by the depth's error times the ray's
+            // climb, and by the pixel's own extent at that range.
+            float depth_precision = 0.0f;
+            if (weighted)
+            {
+                const float per_pixel = z * z / f.fb * std::max(std::fabs(ray.z()), 1.0e-3f);
+                depth_precision = 1.0f / (per_pixel * per_pixel);
+            }
+            const float pixel = z * static_cast<float>(f.stride) / f.K.fy;
+            const float pixel_precision = 12.0f / (pixel * pixel);
+
             if (sign > 0)
             {
                 Voxel& vx = voxels_[key];
+                vx.depth_precision += depth_precision;
+                vx.pixel_precision += pixel_precision;
                 vx.sx += w * ox;
                 vx.sy += w * oy;
                 vx.sz += w * oz;
@@ -223,6 +237,8 @@ void DenseMap::apply_scan(const DepthFrame& f, const Pose& Tws, int sign)
                     voxels_.erase(key);
                     continue;
                 }
+                vx.depth_precision = std::max(0.0f, vx.depth_precision - depth_precision);
+                vx.pixel_precision = std::max(0.0f, vx.pixel_precision - pixel_precision);
                 vx.sx -= w * ox;
                 vx.sy -= w * oy;
                 vx.sz -= w * oz;
@@ -234,12 +250,66 @@ void DenseMap::apply_scan(const DepthFrame& f, const Pose& Tws, int sign)
     if (occ_)
         occ_->apply(f, Tws, sign);
     ++revision_;
+    if (scan_log_)
+    {
+        const std::uint8_t kind = 1;
+        const std::int32_t shape[6] = {sign, f.width, f.height, f.stride, f.offset, f.sensor};
+        float optics[17] = {f.K.fx, f.K.fy, f.K.cx, f.K.cy, f.fb};
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 4; ++c)
+                optics[5 + r * 4 + c] = Tws(r, c);
+        scan_log_->write(reinterpret_cast<const char*>(&kind), 1);
+        scan_log_->write(reinterpret_cast<const char*>(shape), sizeof(shape));
+        scan_log_->write(reinterpret_cast<const char*>(optics), sizeof(optics));
+        scan_log_->write(reinterpret_cast<const char*>(f.depth_mm.data()),
+                         static_cast<std::streamsize>(f.depth_mm.size() * sizeof(std::uint16_t)));
+    }
+}
+
+std::size_t DenseMap::drop_too_near(DepthFrame& f, const Pose& Tws) const
+{
+    if (!occ_ || cfg_.occ_too_near_hits <= 0 || f.empty() || f.K.fx == 0.0f || f.K.fy == 0.0f)
+        return 0;
+    const Eigen::Matrix3f R = Tws.linear();
+    const Eigen::Vector3f t = Tws.translation();
+    const float nearest = cfg_.min_depth_m + cfg_.occ_voxel_size_m;
+    std::size_t dropped = 0;
+    for (int r = 0; r < f.height; ++r)
+    {
+        const float yn = (static_cast<float>(f.offset + r * f.stride) - f.K.cy) / f.K.fy;
+        std::uint16_t* row = &f.depth_mm[static_cast<std::size_t>(r) * f.width];
+        for (int c = 0; c < f.width; ++c)
+        {
+            if (row[c] == 0)
+                continue;
+            const Eigen::Vector3f ray((static_cast<float>(f.offset + c * f.stride) - f.K.cx) / f.K.fx, yn, 1.0f);
+            const float length = ray.norm();
+            if (occ_->matter_within(t, R * (ray / length), nearest * length, cfg_.occ_too_near_hits))
+            {
+                row[c] = 0;
+                ++dropped;
+            }
+        }
+    }
+    f.valid -= std::min<std::size_t>(dropped, f.valid);
+    return dropped;
+}
+
+void DenseMap::mark_scans(std::uint64_t stamp)
+{
+    if (!scan_log_)
+        return;
+    const std::uint8_t kind = 2;
+    scan_log_->write(reinterpret_cast<const char*>(&kind), 1);
+    scan_log_->write(reinterpret_cast<const char*>(&stamp), sizeof(stamp));
+    scan_log_->flush();
 }
 
 bool DenseMap::insert_keyframe(std::uint64_t id, const Pose& Twc, DepthFrame frame, bool active)
 {
     if (frame.empty() || keyframes_.count(id))
         return false;
+    drop_too_near(frame, Twc * frame.T_cam_sensor);
     Entry& e = keyframes_[id];
     e.scans.push_back(std::move(frame));
     e.Twc = Twc;
@@ -262,6 +332,7 @@ bool DenseMap::add_scan(std::uint64_t id, DepthFrame frame)
     for (const DepthFrame& f: e.scans)
         if (f.sensor == frame.sensor)
             return false;
+    drop_too_near(frame, e.Twc * frame.T_cam_sensor);
     e.scans.push_back(std::move(frame));
     ++num_scans_;
     if (e.active)
@@ -401,9 +472,12 @@ std::size_t DenseMap::extract_points(std::vector<float>& xyz, std::uint32_t keep
     return xyz.size() / 3;
 }
 
-std::size_t DenseMap::extract_box(const Eigen::Vector3f& lo, const Eigen::Vector3f& hi, std::vector<float>& xyz) const
+std::size_t DenseMap::extract_box(const Eigen::Vector3f& lo, const Eigen::Vector3f& hi, std::vector<float>& xyz,
+                                  std::vector<float>* precision) const
 {
     xyz.clear();
+    if (precision)
+        precision->clear();
     const std::uint32_t min_n = static_cast<std::uint32_t>(std::max(1, cfg_.min_voxel_points));
     const float voxel = cfg_.voxel_size_m;
     const float half = 0.5f * voxel;
@@ -430,6 +504,11 @@ std::size_t DenseMap::extract_box(const Eigen::Vector3f& lo, const Eigen::Vector
         xyz.push_back((static_cast<float>(ix) + 0.5f) * voxel + ox);
         xyz.push_back((static_cast<float>(iy) + 0.5f) * voxel + oy);
         xyz.push_back((static_cast<float>(iz) + 0.5f) * voxel + oz);
+        if (precision)
+        {
+            precision->push_back(vx.depth_precision / static_cast<float>(vx.n));
+            precision->push_back(vx.pixel_precision / static_cast<float>(vx.n));
+        }
     });
     return xyz.size() / 3;
 }
