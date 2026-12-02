@@ -1027,12 +1027,16 @@ bool Frame::UnprojectStereo(const int &i, Eigen::Vector3f &x3D)
 
 bool Frame::imuIsPreintegrated()
 {
+    if (!mpMutexImu)
+        return mbImuPreintegrated;
     unique_lock<std::mutex> lock(*mpMutexImu);
     return mbImuPreintegrated;
 }
 
 void Frame::setIntegrated()
 {
+    if (!mpMutexImu)
+        mpMutexImu = new std::mutex();
     unique_lock<std::mutex> lock(*mpMutexImu);
     mbImuPreintegrated = true;
 }

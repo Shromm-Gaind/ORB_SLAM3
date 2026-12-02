@@ -37,6 +37,7 @@
 #include <iostream>
 #include <limits>
 #include <cmath>
+#include <execinfo.h>
 #include <map>
 #include <mutex>
 #include <string>
@@ -44,11 +45,14 @@
 #include <vector>
 
 #include <opencv2/core/core.hpp>
+#include <opencv2/imgproc.hpp>
+#include <opencv2/video/tracking.hpp>
 
 #include "Atlas.h"
 #include "DenseMapping.h"
 #include "GroundSurface.h"
 #include "ImuTypes.h"
+#include "StereoDepth.h"
 #include "StereoStream.h"
 #include "System.h"
 #include "Tracking.h"
@@ -73,6 +77,9 @@ struct Options {
     bool exit_on_end = false;
     bool viewer = false;
     bool inertial = false;
+    double movers_hz = 0.0;
+    double movers_reach_m = 20.0;
+    int movers_decimation = 4;
     bool ahead_log = false;
     bool window_log = false;
     bool counts_log = false;
@@ -85,6 +92,7 @@ struct Options {
     double map_disparity_sd = 0.5;
     double map_fine_m = 0.1;
     double map_after_m = 2.0;
+    double map_settle_s = 3.0;
 };
 
 void Usage()
@@ -98,8 +106,12 @@ void Usage()
                  "  --exit-on-end        end when the stream closes; default: connect again\n"
                  "  --viewer             open the Pangolin viewer\n"
                  "  --inertial           stereo-inertial: track with the tracked pair's IMU samples too\n"
+                 "  --movers-hz rate     how often the tracked pair's depth goes out for the watch on what moves (0: never)\n"
+                 "  --movers-decimation n one pixel in n each way of that depth goes out (4, as the map's). Finer was tried: at 2 the points' errors are alike, and a hundred clumps of trees a drive are taken for movers\n"
+                 "  --movers-reach-m m   how far that depth reaches (20), beyond the map's own\n"
                  "  --map-hz rate        how often the map round the vehicle goes out with the poses (2); 0 never\n"
                  "  --map-after-m d      and only once the vehicle is this far from where the current map began (2)\n"
+                 "  --map-settle-s s     and not for this long after the IMU's initialisation corrects the map (3)\n"
                  "  --map-fine-m m       a second window of columns this size about the vehicle after each, for the planner's search (0.1; 0 for none)\n"
                  "  --map-min-hits n     a voxel is occupied in that map once this many keyframes have hit it (3)\n"
                  "  --map-reach-m m      the ground at a column is a plane through the ground this far about it: what the\n"
@@ -150,6 +162,10 @@ bool Parse(int argc, char** argv, Options& o)
         else if (a == "--map-overhead-m") { std::string v; if (!value(v)) return false; o.map_overhead_m = std::atof(v.c_str()); }
         else if (a == "--map-disparity-sd") { std::string v; if (!value(v)) return false; o.map_disparity_sd = std::atof(v.c_str()); }
         else if (a == "--map-after-m") { std::string v; if (!value(v)) return false; o.map_after_m = std::atof(v.c_str()); }
+        else if (a == "--map-settle-s") { std::string v; if (!value(v)) return false; o.map_settle_s = std::atof(v.c_str()); }
+        else if (a == "--movers-hz") { std::string v; if (!value(v)) return false; o.movers_hz = std::atof(v.c_str()); }
+        else if (a == "--movers-decimation") { std::string v; if (!value(v)) return false; o.movers_decimation = std::max(1, std::atoi(v.c_str())); }
+        else if (a == "--movers-reach-m") { std::string v; if (!value(v)) return false; o.movers_reach_m = std::atof(v.c_str()); }
         else if (a == "--map-hz") { std::string v; if (!value(v)) return false; o.map_hz = std::atof(v.c_str()); }
         else if (a.rfind("--", 0) == 0) return false;
         else positional.push_back(a);
@@ -214,6 +230,99 @@ struct Frame {
     bridge::PairHeader header;
     cv::Mat left, right;
 };
+
+// The tracked pair's newest frame, kept for the watch on what moves.
+struct Watched {
+    std::mutex mutex;
+    bool fresh = false;
+    Frame frame;
+
+    void Offer(const Frame& from)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        frame.header = from.header;
+        from.left.copyTo(frame.left);
+        from.right.copyTo(frame.right);
+        fresh = true;
+    }
+
+    bool Take(Frame& to)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!fresh)
+            return false;
+        std::swap(to, frame);
+        fresh = false;
+        return true;
+    }
+};
+
+// The camera's tracked poses by frame stamp, for the watch to know how the eye moved between its pictures.
+struct TrackedPoses {
+    std::mutex mutex;
+    std::deque<std::pair<std::uint64_t, Sophus::SE3f>> poses;
+
+    void Put(std::uint64_t stamp, const Sophus::SE3f& Tcw)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        poses.emplace_back(stamp, Tcw);
+        while (poses.size() > 64)
+            poses.pop_front();
+    }
+
+    bool Find(std::uint64_t stamp, Sophus::SE3f& Tcw)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        for (auto it = poses.rbegin(); it != poses.rend(); ++it)
+            if (it->first == stamp)
+            {
+                Tcw = it->second;
+                return true;
+            }
+        return false;
+    }
+};
+
+// Where each pixel of the newer picture was in the older: the older is first drawn as the newer eye would
+// see a still world of this depth, so the flow sought is only what that leaves, and the two are added.
+void FlowSince(const cv::Mat& now, const cv::Mat& before, const std::vector<float>& depth, const Sophus::SE3f& beforeFromNow,
+               float focal, float cx, float cy, cv::Ptr<cv::DISOpticalFlow>& dis, cv::Mat& dx, cv::Mat& dy)
+{
+    const int width = now.cols, height = now.rows;
+    cv::Mat mapX(height, width, CV_32FC1), mapY(height, width, CV_32FC1);
+    const Eigen::Matrix3f R = beforeFromNow.rotationMatrix();
+    const Eigen::Vector3f t = beforeFromNow.translation();
+    for (int v = 0; v < height; ++v)
+    {
+        float* mx = mapX.ptr<float>(v);
+        float* my = mapY.ptr<float>(v);
+        for (int u = 0; u < width; ++u)
+        {
+            float z = depth[static_cast<std::size_t>(v) * width + u];
+            if (!(z > 0.0f) || !std::isfinite(z))
+                z = 1e5f;
+            const Eigen::Vector3f p = R * Eigen::Vector3f((u - cx) / focal * z, (v - cy) / focal * z, z) + t;
+            const float pz = std::max(p.z(), 0.1f);
+            mx[u] = focal * p.x() / pz + cx;
+            my[u] = focal * p.y() / pz + cy;
+        }
+    }
+    cv::Mat drawn, left;
+    cv::remap(before, drawn, mapX, mapY, cv::INTER_LINEAR, cv::BORDER_REPLICATE);
+    if (!dis)
+        dis = cv::DISOpticalFlow::create(cv::DISOpticalFlow::PRESET_MEDIUM);
+    cv::Mat flow;
+    dis->calc(now, drawn, flow);
+    dx.create(height, width, CV_32FC1);
+    dy.create(height, width, CV_32FC1);
+    for (int v = 0; v < height; ++v)
+        for (int u = 0; u < width; ++u)
+        {
+            const cv::Vec2f f = flow.at<cv::Vec2f>(v, u);
+            dx.at<float>(v, u) = mapX.at<float>(v, u) + f[0] - u;
+            dy.at<float>(v, u) = mapY.at<float>(v, u) + f[1] - v;
+        }
+}
 
 // The tracked pair's frames between the reader and the tracker.
 class FrameQueue {
@@ -300,7 +409,7 @@ private:
 // every other pair's straight to the dense mapper as its next sensor, and the
 // pairs' IMU samples into the buffer.
 void ReadStream(const Options& options, ORB_SLAM3::DenseMapping* dense, FrameQueue& queue, ImuBuffer& imu,
-                std::atomic<bool>& ended)
+                std::atomic<bool>& ended, Watched* watched)
 {
     std::map<std::uint16_t, int> sensors;
     std::vector<std::uint8_t> header(bridge::kHeaderBytes);
@@ -350,6 +459,8 @@ void ReadStream(const Options& options, ORB_SLAM3::DenseMapping* dense, FrameQue
                 break;
             if (h.name == options.track)
             {
+                if (watched)
+                    watched->Offer(frame);
                 queue.Push(std::move(frame));
                 continue;
             }
@@ -375,6 +486,136 @@ void ReadStream(const Options& options, ORB_SLAM3::DenseMapping* dense, FrameQue
             break;
     }
     ended = true;
+}
+
+// The watch on what moves: `hz` times a second the tracked pair's newest frame is matched to
+// `reach` metres, whether or not it becomes a keyframe, and its depth goes out decimated to where
+// the poses go, with its time and its eye's place on base_link (StereoStream.h). The map takes
+// depth at keyframes alone and no farther than a trunk's hits stay together; what moves has to
+// be seen while the vehicle stands, and from farther off.
+void WatchMovers(double hz, float reach, int decimation, const dense_mapping::DenseConfig& config, Watched& watched,
+                 TrackedPoses& poses, int fd, const addrinfo* to)
+{
+    constexpr float kNearest = 0.8f;
+    // The map's own matchers are made at its first keyframes; this one is made once they are
+    const auto kSettle = std::chrono::seconds(4);
+    bool begun = false;
+    std::chrono::steady_clock::time_point first;
+    std::unique_ptr<dense_mapping::StereoMatcher> matcher;
+    const auto period = std::chrono::duration<double>(1.0 / hz);
+    auto next = std::chrono::steady_clock::now();
+    std::vector<std::uint8_t> datagram;
+    std::uint32_t seq = 0;
+    double matchMs = 0;
+    Frame frame;
+    cv::Mat before, flowX, flowY;
+    Sophus::SE3f beforeTcw;
+    std::uint64_t beforeNs = 0;
+    cv::Ptr<cv::DISOpticalFlow> dis;
+    constexpr float kFlowUnit = 16.0f;
+    constexpr std::int16_t kNoFlow = std::numeric_limits<std::int16_t>::min();
+    while (!gStop)
+    {
+        std::this_thread::sleep_until(next);
+        next += std::chrono::duration_cast<std::chrono::steady_clock::duration>(period);
+        if (!watched.Take(frame))
+            continue;
+        if (!begun)
+        {
+            begun = true;
+            first = std::chrono::steady_clock::now();
+        }
+        if (std::chrono::steady_clock::now() - first < kSettle)
+            continue;
+        const auto& h = frame.header;
+        const int width = static_cast<int>(h.width), height = static_cast<int>(h.height);
+        if (!matcher || matcher->width() != width || matcher->height() != height)
+        {
+            dense_mapping::StereoConfig cfg;
+            cfg.eight_paths = config.stereo_eight_paths;
+            cfg.census_slack = config.stereo_census_slack;
+            cfg.refine = config.stereo_refine;
+            std::unique_ptr<dense_mapping::StereoBackend> device;
+            if (config.stereo_backend == "sycl")
+                device = dense_mapping::make_sycl_stereo_backend();
+            matcher.reset(new dense_mapping::StereoMatcher(width, height, h.focal_px * h.baseline_m, kNearest, reach, cfg,
+                                                           std::move(device)));
+            std::cout << "[Bridge] the watch on what moves: " << h.name << " matched " << hz << " times a second to "
+                      << reach << " m, " << matcher->levels() << " disparity levels" << std::endl;
+        }
+        const auto started = std::chrono::steady_clock::now();
+        const std::vector<float>& depth = matcher->depth(frame.left.data, frame.right.data);
+        matchMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+        dense_mapping::Intrinsics K;
+        K.fx = K.fy = h.focal_px;
+        K.cx = h.cx_px;
+        K.cy = h.cy_px;
+        const dense_mapping::DepthFrame scan = dense_mapping::decimate_depth_f32(
+            depth.data(), width, height, static_cast<std::size_t>(width) * sizeof(float), K, decimation, kNearest, reach);
+        Sophus::SE3f Tcw;
+        bool posed = false;
+        for (int tries = 0; tries < 30 && !(posed = poses.Find(h.sim_time_ns, Tcw)) && !gStop; ++tries)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        const bool flowed = posed && beforeNs != 0 && before.size() == frame.left.size();
+        if (flowed)
+            FlowSince(frame.left, before, depth, beforeTcw * Tcw.inverse(), h.focal_px, h.cx_px, h.cy_px, dis, flowX, flowY);
+        bridge::DepthHeader out;
+        out.before_ns = flowed ? beforeNs : 0;
+        out.width = static_cast<std::uint16_t>(scan.width);
+        out.height = static_cast<std::uint16_t>(scan.height);
+        out.stride = static_cast<std::uint16_t>(scan.stride);
+        out.offset = static_cast<std::uint16_t>(scan.offset);
+        out.sim_time_ns = h.sim_time_ns;
+        out.seq = seq++;
+        out.focal_px = h.focal_px;
+        out.cx_px = h.cx_px;
+        out.cy_px = h.cy_px;
+        out.fb = h.focal_px * h.baseline_m;
+        out.translation = h.translation;
+        out.rotation = h.rotation;
+        std::vector<std::int16_t> moved(static_cast<std::size_t>(scan.width) * scan.height * 2, kNoFlow);
+        if (flowed)
+            for (int r = 0; r < scan.height; ++r)
+                for (int c = 0; c < scan.width; ++c)
+                {
+                    const int v = scan.offset + r * scan.stride, u = scan.offset + c * scan.stride;
+                    if (v >= height || u >= width)
+                        continue;
+                    const float x = flowX.at<float>(v, u), y = flowY.at<float>(v, u);
+                    if (u + x < 2 || u + x > width - 3 || v + y < 2 || v + y > height - 3 || std::abs(x) > 2000 || std::abs(y) > 2000)
+                        continue;
+                    const std::size_t at = (static_cast<std::size_t>(r) * scan.width + c) * 2;
+                    moved[at] = static_cast<std::int16_t>(std::lround(x * kFlowUnit));
+                    moved[at + 1] = static_cast<std::int16_t>(std::lround(y * kFlowUnit));
+                }
+        if (posed)
+        {
+            frame.left.copyTo(before);
+            beforeTcw = Tcw;
+            beforeNs = h.sim_time_ns;
+        }
+        else
+            beforeNs = 0;
+        const std::size_t depthBytes = static_cast<std::size_t>(scan.width) * sizeof(std::uint16_t);
+        const std::size_t rowBytes = 3 * depthBytes;
+        const int rowsEach = std::max<int>(1, static_cast<int>((bridge::kMostWindowBytes - bridge::kDepthHeaderBytes) / rowBytes));
+        out.chunks = static_cast<std::uint16_t>((scan.height + rowsEach - 1) / rowsEach);
+        for (int first = 0; first < scan.height; first += rowsEach)
+        {
+            out.chunk = static_cast<std::uint16_t>(first / rowsEach);
+            out.first_row = static_cast<std::uint16_t>(first);
+            out.rows = static_cast<std::uint16_t>(std::min(rowsEach, scan.height - first));
+            datagram.resize(bridge::kDepthHeaderBytes + out.rows * rowBytes);
+            bridge::PackDepthHeader(out, datagram.data());
+            std::memcpy(datagram.data() + bridge::kDepthHeaderBytes,
+                        scan.depth_mm.data() + static_cast<std::size_t>(first) * scan.width, out.rows * depthBytes);
+            std::memcpy(datagram.data() + bridge::kDepthHeaderBytes + out.rows * depthBytes,
+                        moved.data() + static_cast<std::size_t>(first) * scan.width * 2, out.rows * 2 * depthBytes);
+            sendto(fd, datagram.data(), datagram.size(), 0, to->ai_addr, to->ai_addrlen);
+        }
+    }
+    if (seq > 0)
+        std::cout << "[Bridge] the watch on what moves: " << seq << " frames, " << matchMs / seq << " ms a match" << std::endl;
 }
 
 // The newest tracked pose of base_link in ORB-SLAM3's world, for the ahead log's thread.
@@ -704,6 +945,7 @@ Sophus::SE3f EyeInBase(const bridge::PairHeader& h)
 
 int main(int argc, char** argv)
 {
+    std::set_terminate([] { void* frames[48]; backtrace_symbols_fd(frames, backtrace(frames, 48), 2); std::abort(); });
     Options options;
     if (!Parse(argc, argv, options))
     {
@@ -736,7 +978,15 @@ int main(int argc, char** argv)
     FrameQueue queue(options.every_frame);
     std::atomic<bool> ended{false};
     ImuBuffer imu;
-    std::thread reader(ReadStream, std::cref(options), dense, std::ref(queue), std::ref(imu), std::ref(ended));
+    Watched watched;
+    TrackedPoses trackedPoses;
+    const bool watching = options.movers_hz > 0 && dense && outFd >= 0;
+    std::thread reader(ReadStream, std::cref(options), dense, std::ref(queue), std::ref(imu), std::ref(ended),
+                       watching ? &watched : nullptr);
+    std::thread watch;
+    if (watching)
+        watch = std::thread(WatchMovers, options.movers_hz, static_cast<float>(options.movers_reach_m), options.movers_decimation, dense->GetConfig(),
+                            std::ref(watched), std::ref(trackedPoses), outFd, outInfo);
 
     if (options.scan_log && dense && !options.log_dir.empty())
         dense->LogScans(options.log_dir + "/scans.bin");
@@ -762,6 +1012,8 @@ int main(int argc, char** argv)
     std::uint64_t tracked = 0, valid = 0;
     std::uint32_t epoch = 0;
     bool begun = false, imuInitialised = false;
+    int imuCorrections = 0;
+    double settledAt = 0.0;
     bool mapPlaced = false, mapTravelled = false;
     Eigen::Vector3f mapBegan = Eigen::Vector3f::Zero();
     std::uint64_t imuSamples = 0, framesWithoutImu = 0;
@@ -793,6 +1045,8 @@ int main(int argc, char** argv)
         const float trackMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - started).count();
         ++tracked;
         trackMsSum += trackMs;
+        if (slam.GetTrackingState() == ORB_SLAM3::Tracking::OK || slam.GetTrackingState() == ORB_SLAM3::Tracking::OK_KLT)
+            trackedPoses.Put(h.sim_time_ns, Tcw);
 
         bridge::Pose pose;
         pose.state = static_cast<std::int16_t>(slam.GetTrackingState());
@@ -807,11 +1061,15 @@ int main(int argc, char** argv)
             pose.keyframes = static_cast<std::uint32_t>(map->KeyFramesInMap());
             const bool tracking = pose.state == ORB_SLAM3::Tracking::OK || pose.state == ORB_SLAM3::Tracking::OK_KLT;
             const bool initialised = options.inertial && map->isImuInitialized();
+            const int corrections = initialised ? int(map->GetIniertialBA1()) + int(map->GetIniertialBA2()) : 0;
             if (tracking && (!begun || map->GetId() != mapId || map->GetInitKFid() != originKf ||
-                             initialised != imuInitialised))
+                             initialised != imuInitialised || corrections != imuCorrections))
             {
                 if (begun)
                     ++epoch;
+                if (corrections > imuCorrections)
+                    settledAt = t + options.map_settle_s;
+                imuCorrections = corrections;
                 if (!begun || map->GetId() != mapId || map->GetInitKFid() != originKf)
                     mapPlaced = mapTravelled = false;
                 begun = true;
@@ -842,7 +1100,7 @@ int main(int argc, char** argv)
                 mapBegan = camera;
             {
                 std::lock_guard<std::mutex> lock(latest.mutex);
-                latest.travelled = mapTravelled;
+                latest.travelled = mapTravelled && t >= settledAt;
                 latest.valid = true;
                 latest.t = t;
                 latest.base = Tcw.inverse() * eye.inverse();
@@ -894,6 +1152,8 @@ int main(int argc, char** argv)
         ahead.join();
     if (windows.joinable())
         windows.join();
+    if (watch.joinable())
+        watch.join();
     std::cout << "[Bridge] " << tracked << " frames tracked, " << valid << " with a pose, " << queue.Dropped()
               << " skipped, the map frame begun again " << epoch << " times" << std::endl;
     if (!slam.isShutDown())

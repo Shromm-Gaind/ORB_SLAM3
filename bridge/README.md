@@ -23,12 +23,15 @@ orbslam3_bridge Vocabulary/ORBvoc.txt ros2/orbslam3/config/stereo-inertial/orbsl
 | `--viewer` | off | Open the Pangolin viewer |
 | `--map-hz rate` | 2 | How often the map round the vehicle goes out with the poses (below); 0 never |
 | `--map-after-m d` | 2 | ... and only once the vehicle is this far from where the current map's IMU initialised: standing still, every keyframe repeats the first one's depth errors, and ORB-SLAM3 begins an inertial map again every few seconds until the vehicle has moved |
+| `--map-settle-s s` | 3 | ... and not for this long after each of the two corrections that finish the IMU's initialisation, each of which begins the map frame again: they move every keyframe at once, and until the dense map has put its depth back the ground round the vehicle reads as obstacles |
 | `--map-min-hits n` | 3 | A voxel counts as occupied in that map once this many keyframes have hit it |
 | `--map-reach-m m` | 0.8 | The ground at a column is a plane through the ground this far about it: what the vehicle's footprint spans |
 | `--map-overhead-m m` | 1.0 | What stands in a column is looked for no higher than this above the ground: the vehicle's height |
 | `--map-disparity-sd px` | 0.5 | The stereo matcher's disparity error, one standard deviation |
 | `--map-fine-m m` | 0.1 | After each window, a second of 120 columns this size about the vehicle (12 m at 0.1 m), for a planner that searches finer than the map's 0.2 m columns; no finer than the occupancy grid's voxels, and 0 for none |
 | `--counts-log` | off | With `--log-dir`, write `counts.bin`: for each finer window, a 36-byte header (time in ns as u64; epoch, voxels a side and levels as u32; the corner's x, y, z and the voxel size as f32) and then, for every voxel with z innermost, how many keyframes hit it and how many saw through it, a byte each, at most 255 |
+| `--movers-hz` | 0 | How often the tracked pair's newest frame is matched for the watch on what moves and its depth sent to where the poses go (below); 0 never. With the depth goes the optical flow since the picture before (DIS, on the older image first drawn as the newer eye would see a still world of this depth, by the tracked poses), as where each pixel was in it |
+| `--movers-reach-m` | 20 | How far that depth reaches, beyond the map's own |
 | `--scan-log` | off | With `--log-dir` and `--counts-log`, write `scans.bin`: every depth scan as the map takes it or gives it back (`DenseMap::log_scans`), with each counted window's time between them. `occupancy_replay scans.bin counts.bin out.bin [min-hits] [name=value ...]` builds the occupancy grid again from it and writes each of those windows' voxels as `counts.bin` does, each voxel's state before its counts: what a change to the grid makes of a drive already driven. `surface_replay scans.bin counts.bin out.bin [name=value ...]` builds the whole dense map again and writes the ground surface fitted at each of those windows |
 | `--ahead-log` | off | With `--log-dir`, write `ahead.bin` and `ahead_cloud.bin`: what the occupancy grid and the dense cloud know round the vehicle (below) |
 | `--inertial` | off | Stereo-inertial (`System::IMU_STEREO`): each frame is tracked with the tracked pair's IMU samples since the frame before |
@@ -166,6 +169,19 @@ moves never gets one.
 `--window-log` writes each window sent to `windows.bin` in `--log-dir`, to measure when a thing enters the map:
 `u64` `sim_time_ns`, `u32` `epoch`, `5 × f32` (the origin, the column size, the level height), then two `u32` a
 column: its occupied levels as sent, and as they are with every voxel a single keyframe has hit.
+
+## Out: the depth for the watch on what moves
+
+The map takes depth at keyframes alone, and no farther than a trunk's hits stay together (8 m for the
+far pair): a vehicle standing still makes no keyframes, and a truck at 4 m/s is 2 s from 8 m. With
+`--movers-hz` a thread of its own matches the tracked pair's newest frame that often, whatever the
+tracker makes of it, to `--movers-reach-m`, and sends the depth decimated as the map's is
+(`DenseMapping.decimation`) to where the poses go, as `VDEP` datagrams (`DepthHeader` in
+`StereoStream.h`): an 88-byte header with the picture's size, stride and offset, its time, the
+focal length, principal point and focal length times baseline, and the left eye's optical frame in
+`base_link`; then whole rows of 16-bit millimetres along the optical axis, 0 where there is none.
+A picture goes as several datagrams of at most 60 kB. The receiver puts the picture in the map by
+the pose of its time; `slam-node run --movers` follows what moves in it.
 
 ## The ahead log
 

@@ -344,7 +344,7 @@ private:
 
     bool mbImuPreintegrated;
 
-    std::mutex *mpMutexImu;
+    std::mutex *mpMutexImu = nullptr;
 
 public:
     GeometricCamera* mpCamera, *mpCamera2;

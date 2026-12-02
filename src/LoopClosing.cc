@@ -250,7 +250,22 @@ void LoopClosing::Run()
 
                         Eigen::Vector3d phi = LogSO3(g2oSww_new.rotation().toRotationMatrix());
                         if (Verbose::on) cout << "phi = " << phi.transpose() << endl; 
-                        if (fabs(phi(0))<0.008f && fabs(phi(1))<0.008f && fabs(phi(2))<0.349f)
+                        // How far the loop would move the camera, against how far an inertial map can
+                        // have drifted over the way driven since the keyframe it closes on: a floor
+                        // and a share of that way, and less of both upwards, where gravity holds it.
+                        // A loop that asks for more is a wrong match (15 inliers on ground that looks
+                        // alike everywhere), and correcting to it leaves the dense map with the same
+                        // ground at two heights.
+                        const double kDriftFloor = 0.10, kDriftShare = 0.03, kDriftFloorUp = 0.05, kDriftShareUp = 0.004;
+                        double dWay = 0.0;
+                        for (KeyFrame* pKF = mpCurrentKF; pKF && pKF != mpLoopMatchedKF && pKF->mnId > mpLoopMatchedKF->mnId && pKF->mPrevKF; pKF = pKF->mPrevKF)
+                            dWay += (pKF->GetCameraCenter() - pKF->mPrevKF->GetCameraCenter()).norm();
+                        const Eigen::Vector3d vMoved = mg2oLoopScw.inverse().translation() - Twc.translation();
+                        const bool bWithinDrift = vMoved.norm() <= kDriftFloor + kDriftShare * dWay
+                                                  && std::fabs(vMoved(2)) <= kDriftFloorUp + kDriftShareUp * dWay;
+                        if (Verbose::on) cout << "[LC] loop would move the camera " << vMoved.norm() << " m (" << vMoved(2) << " m up) after "
+                                              << dWay << " m driven: " << (bWithinDrift ? "within drift" : "more than drift, refused") << endl;
+                        if (bWithinDrift && fabs(phi(0))<0.008f && fabs(phi(1))<0.008f && fabs(phi(2))<0.349f)
                         {
                             if(mpCurrentKF->GetMap()->IsInertial())
                             {

@@ -256,6 +256,50 @@ inline void PackColumn(const Column& c, std::uint8_t* b)
     Write<std::uint16_t>(b, 18, c.standing_sd);
 }
 
+// A depth picture for the watch on what moves (bridge/README.md): the tracked pair's left eye,
+// one pixel in `stride` from `offset`, millimetres along the optical axis and 0 where there is
+// none, with the picture's time and the eye's optical frame in base_link. One picture goes as
+// several datagrams, whole rows each.
+constexpr std::size_t kDepthHeaderBytes = 88;
+
+struct DepthHeader {
+    std::uint16_t chunk = 0, chunks = 0;
+    std::uint16_t width = 0, height = 0, stride = 0, offset = 0;
+    std::uint16_t first_row = 0, rows = 0;
+    std::uint64_t sim_time_ns = 0;
+    std::uint32_t seq = 0;
+    float focal_px = 0, cx_px = 0, cy_px = 0, fb = 0;
+    std::array<float, 3> translation{};
+    std::array<float, 4> rotation{};
+    std::uint64_t before_ns = 0;
+};
+
+inline void PackDepthHeader(const DepthHeader& h, std::uint8_t* b)
+{
+    std::memset(b, 0, kDepthHeaderBytes);
+    std::memcpy(b, "VDEP", 4);
+    Write<std::uint16_t>(b, 4, kVersion);
+    Write<std::uint16_t>(b, 6, h.chunk);
+    Write<std::uint16_t>(b, 8, h.chunks);
+    Write<std::uint16_t>(b, 10, h.width);
+    Write<std::uint16_t>(b, 12, h.height);
+    Write<std::uint16_t>(b, 14, h.stride);
+    Write<std::uint16_t>(b, 16, h.offset);
+    Write<std::uint16_t>(b, 18, h.first_row);
+    Write<std::uint16_t>(b, 20, h.rows);
+    Write<std::uint64_t>(b, 24, h.sim_time_ns);
+    Write<std::uint32_t>(b, 32, h.seq);
+    Write<float>(b, 36, h.focal_px);
+    Write<float>(b, 40, h.cx_px);
+    Write<float>(b, 44, h.cy_px);
+    Write<float>(b, 48, h.fb);
+    for (std::size_t i = 0; i < 3; ++i)
+        Write<float>(b, 52 + 4 * i, h.translation[i]);
+    for (std::size_t i = 0; i < 4; ++i)
+        Write<float>(b, 64 + 4 * i, h.rotation[i]);
+    Write<std::uint64_t>(b, 80, h.before_ns);
+}
+
 // The ground of a column from the heights of the cloud's points in it, counted in bins from the
 // bottom: the lower quartile, so that neither a stray point below the ground nor what stands on
 // it or hangs over it is taken for it. kNoGround with no points.
