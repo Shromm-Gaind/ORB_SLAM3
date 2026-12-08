@@ -268,6 +268,9 @@ public:
     // MapPoints associated to keypoints, NULL pointer if no association.
     // Flag to identify outlier associations.
     std::vector<bool> mvbOutlier;
+    // Keypoints taken to lie on something that moves (empty: none are): the local map is not sought in them and
+    // no map point is made of them.
+    std::vector<bool> mvbMoving;
     int mnCloseMPs;
 
     // Keypoints are assigned to cells in a grid to reduce matching complexity when projecting MapPoints.

@@ -89,6 +89,9 @@ namespace ORB_SLAM3
                     {
                         const size_t idx = *vit;
 
+                        if(!F.mvbMoving.empty() && F.mvbMoving[idx])
+                            continue;
+
                         if(F.mvpMapPoints[idx])
                             if(F.mvpMapPoints[idx]->Observations()>0)
                                 continue;

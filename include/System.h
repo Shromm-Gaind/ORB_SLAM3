@@ -150,6 +150,18 @@
          // Information from most recent processed frame
          // You can call this right after TrackMonocular (or stereo or RGBD)
          int GetTrackingState();
+         // How many of the local map's points the last frame was tracked by.
+         int GetMatchesInliers();
+         // Stereo: find each frame's step from the one before it by the two alone and hold the local map to it; how many
+         // points agreed on the last frame's, and whether it was taken for the pose.
+         void SetStereoOdometry(bool on);
+         // With that: keep keypoints on what moves rigidly, by superpixel, out of the map. And how many the last frame had.
+         void SetMoverMasking(bool on);
+         // What moves in the next frame given to track (Tracking::mMovingMask).
+         void SetMovingMask(const cv::Mat &mask);
+         int GetMovingPoints();
+         int GetOdometryInliers();
+         bool GetOdometryUsed();
          std::vector<MapPoint*> GetTrackedMapPoints();
          std::vector<cv::KeyPoint> GetTrackedKeyPointsUn();
          Atlas* GetAtlas() { return mpAtlas; }

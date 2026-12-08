@@ -109,6 +109,21 @@ public:
     void NewDataset();
     int GetNumberDataset();
     int GetMatchesInliers();
+    // How many of the last frame's stereo points agree on the step from it to the last frame tracked (0: none found),
+    // and whether that step was taken for the frame's pose: the local map could not track it, or stepped otherwise.
+    int GetOdometryInliers() const { return mnOdometryInliers; }
+    bool GetOdometryUsed() const { return mbOdometryUsed; }
+    // How many of the frame's keypoints were taken to lie on something that moves.
+    int GetMovingPoints() const { return mnMovingPoints; }
+    void MarkMoving();
+    // With that: find what moves as a rigid body of its own, spread it over the superpixels it lies in, and keep
+    // the keypoints there out of the local map's matching and out of new map points.
+    bool mbMaskMovers = false;
+    // What moves in the next frame, set where it does, at any share of the picture's size (empty: nothing):
+    // the keypoints there are kept out of the frames' step, the local map's matching and new map points.
+    cv::Mat mMovingMask;
+    // Stereo: find each frame's step from the one before it by the two alone, and hold the local map to it.
+    bool mbStereoOdometry = false;
 
     //DEBUG
     void SaveSubTrajectory(string strNameFile_frames, string strNameFile_kf, string strFolder="");
@@ -235,6 +250,7 @@ protected:
     void UpdateLocalKeyFrames();
 
     bool TrackLocalMap();
+    bool StepFromLastFrame(Sophus::SE3f &Tstep, int &nHeld);
     void SearchLocalPoints();
 
     bool NeedNewKeyFrame();
@@ -333,6 +349,10 @@ protected:
     // Points seen as close by the stereo/RGBD sensor are considered reliable
     // and inserted from just one frame. Far points requiere a match in two keyframes.
     float mThDepth;
+    int mnOdometryInliers = 0, mnMovingPoints = 0;
+    bool mbOdometryUsed = false, mbOdometryStep = false;
+    Eigen::Vector3f mOdometryStep = Eigen::Vector3f::Zero();
+    double mOdometryStepDt = 0.0, mOdometryStepTime = 0.0;
 
     // For RGB-D inputs only. For some datasets (e.g. TUM) the depthmap values are scaled.
     float mDepthMapFactor;

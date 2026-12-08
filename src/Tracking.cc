@@ -35,6 +35,12 @@
 #include "MLPnPsolver.h"
 #include "GeometricTools.h"
 
+#include <opencv2/calib3d.hpp>
+#include <opencv2/imgproc.hpp>
+#include <opencv2/ximgproc.hpp>
+#include <set>
+#include <fstream>
+#include <cstdlib>
 #include <iostream>
 
 #include <mutex>
@@ -1686,6 +1692,7 @@ Sophus::SE3f Tracking::GrabImageStereo(const cv::Mat &imRectLeft, const cv::Mat 
 
     //cout << "Incoming frame ended" << endl;
 
+    MarkMoving();
     mCurrentFrame.mNameFile = filename;
     mCurrentFrame.mnDataset = mnNumDataset;
 
@@ -2314,6 +2321,17 @@ void Tracking::Track()
         // If we have an initial estimation of the camera pose and matching. Track the local map.
         if(!mbOnlyTracking)
         {
+            mnOdometryInliers = 0;
+            mbOdometryUsed = false;
+            Sophus::SE3f Tstep, Tbefore;
+            int nHeld = 0;
+            bool bStep = false;
+            if(bOK && mbStereoOdometry && (mSensor==System::STEREO || mSensor==System::IMU_STEREO) &&
+               (mState==OK || mState==RECENTLY_LOST))
+            {
+                Tbefore = mLastFrame.GetPose();
+                bStep = StepFromLastFrame(Tstep, nHeld);
+            }
             if(bOK)
             {
                 bOK = TrackLocalMap();
@@ -2321,6 +2339,37 @@ void Tracking::Track()
             }
             if(Verbose::on && !bOK)
                 cout << "Fail to track local map!" << endl;
+            if(bStep)
+            {
+                const float kApartM = 0.05f, kApartShare = 0.3f, kApartRad = 0.02f;
+                const double dt = mCurrentFrame.mTimeStamp-mLastFrame.mTimeStamp;
+                mnOdometryInliers = nHeld;
+                bool bUse = !bOK;
+                if(bOK)
+                {
+                    const Sophus::SE3f Tmap = mCurrentFrame.GetPose() * Tbefore.inverse();
+                    const float off = (Tmap.translation()-Tstep.translation()).norm();
+                    const float turn = Eigen::AngleAxisf(Tmap.rotationMatrix().transpose()*Tstep.rotationMatrix()).angle();
+                    bUse = off>kApartM+kApartShare*Tstep.translation().norm() || turn>kApartRad;
+                    if(bUse)
+                        cout << "[Track] " << mCurrentFrame.mTimeStamp << " s: the local map's step is " << off << " m and " << turn*57.3f
+                             << " deg from the frames' own (" << nHeld << " points); theirs is taken" << endl;
+                }
+                if(bUse)
+                {
+                    mCurrentFrame.SetPose(Tstep * Tbefore);
+                    fill(mCurrentFrame.mvpMapPoints.begin(),mCurrentFrame.mvpMapPoints.end(),static_cast<MapPoint*>(NULL));
+                    fill(mCurrentFrame.mvbOutlier.begin(),mCurrentFrame.mvbOutlier.end(),false);
+                    if(mSensor==System::IMU_STEREO && mpAtlas->isImuInitialized() && dt>0)
+                        mCurrentFrame.SetVelocity((mCurrentFrame.GetImuPosition()-mLastFrame.GetImuPosition())/static_cast<float>(dt));
+                    mbOdometryUsed = true;
+                    bOK = true;
+                }
+                mbOdometryStep = true;
+                mOdometryStep = Tstep.translation();
+                mOdometryStepDt = dt;
+                mOdometryStepTime = mCurrentFrame.mTimeStamp;
+            }
         }
         else
         {
@@ -3265,6 +3314,252 @@ bool Tracking::TrackLocalMap()
     }
 }
 
+// The motion from the last frame to this one, by the two frames alone. The last frame's stereo points, each
+// with its own depth, are sought in this one by what they look like, near where the turn the gyro measured
+// would put them, and the motion is the one most of them agree on that turns as the gyro did and steps much
+// as the frame before did: a mover that fills the picture carries many points with it, rigidly, but not
+// with the vehicle's own turn nor from one frame to the next with its own step. The local map is made at
+// keyframes, so a view it has no points for yet, or one mostly hidden, leaves it nothing, and a mover's
+// points in it pull the pose and the speed with them; two frames a moment apart share most of what either
+// sees, and the speed is not asked. Asked to mask what moves, the points that agree on another rigid
+// motion, or still move of those that did, are spread over the picture's superpixels: one holding more
+// points that move than points that do not moves, and so does one beside it that holds none that do not,
+// which takes a mover's featureless body and its unmatched points with it.
+bool Tracking::StepFromLastFrame(Sophus::SE3f &Tstep, int &nHeld)
+{
+    const int kLeastInliers = 30, kMostDistance = 64, kTries = 3, kLeastMover = 15;
+    const float kWindowPx = 80.0f, kReprojectionPx = 2.5f, kTurnSlackRad = 0.035f, kTurnShare = 0.25f;
+    const float kMostSpeed = 8.0f, kMostChange = 8.0f, kStepSlackM = 0.03f, kFarM = 30.0f, kMovedPx = 4.0f;
+    const double kLongestGap = 0.3;
+    nHeld = 0;
+    if(!mLastFrame.isSet() || !mCurrentFrame.isSet() || mLastFrame.Nleft != -1)
+        return false;
+    const double dt = mCurrentFrame.mTimeStamp-mLastFrame.mTimeStamp;
+    if(dt<=0)
+        return false;
+
+    const Sophus::SE3f Tlast = mLastFrame.GetPose();
+    Eigen::Matrix3f Rgyro = (mCurrentFrame.GetPose() * Tlast.inverse()).rotationMatrix();
+    if(mSensor==System::IMU_STEREO && mCurrentFrame.mpImuPreintegratedFrame)
+    {
+        const Eigen::Matrix3f Rbc = mCurrentFrame.mImuCalib.mTbc.rotationMatrix();
+        const Eigen::Matrix3f dR = IMU::NormalizeRotation(mCurrentFrame.mpImuPreintegratedFrame->GetDeltaRotation(mLastFrame.mImuBias));
+        Rgyro = Rbc.transpose() * dR.transpose() * Rbc;
+    }
+    const float turned = Eigen::AngleAxisf(Rgyro).angle();
+    const bool bBefore = mbOdometryStep && mLastFrame.mTimeStamp-mOdometryStepTime<kLongestGap;
+    const Eigen::Vector3f tBefore = Rgyro * mOdometryStep * static_cast<float>(dt/std::max(mOdometryStepDt, 1e-3));
+    const float fx = Frame::fx, fy = Frame::fy, cx = Frame::cx, cy = Frame::cy;
+    const bool bWasMoving = !mLastFrame.mvbMoving.empty();
+
+    std::vector<cv::Point3f> vAllPoints;
+    std::vector<cv::Point2f> vAllPixels;
+    std::vector<int> vAllAt, vLeft, vMovedBefore;
+    for(int i=0; i<mLastFrame.N; i++)
+    {
+        const float z = mLastFrame.mvDepth[i];
+        if(z<=0 || z>kFarM)
+            continue;
+        const cv::KeyPoint &kp = mLastFrame.mvKeysUn[i];
+        const Eigen::Vector3f ray = Rgyro * Eigen::Vector3f((kp.pt.x-cx)/fx, (kp.pt.y-cy)/fy, 1.0f);
+        if(ray.z()<=0.1f)
+            continue;
+        const float u = fx*ray.x()/ray.z()+cx, v = fy*ray.y()/ray.z()+cy;
+        const vector<size_t> vNear = mCurrentFrame.GetFeaturesInArea(u, v, kWindowPx);
+        if(vNear.empty())
+            continue;
+        const cv::Mat d = mLastFrame.mDescriptors.row(i);
+        int best = 256, second = 256;
+        size_t at = 0;
+        for(size_t j : vNear)
+        {
+            const int dist = ORBmatcher::DescriptorDistance(d, mCurrentFrame.mDescriptors.row(j));
+            if(dist<best)
+            {
+                second = best;
+                best = dist;
+                at = j;
+            }
+            else if(dist<second)
+                second = dist;
+        }
+        if(best>kMostDistance || best*10>second*8)
+            continue;
+        const int n = static_cast<int>(vAllPoints.size());
+        vAllPoints.push_back(cv::Point3f((kp.pt.x-cx)*z/fx, (kp.pt.y-cy)*z/fy, z));
+        vAllPixels.push_back(mCurrentFrame.mvKeysUn[at].pt);
+        vAllAt.push_back(static_cast<int>(at));
+        if(bWasMoving && mLastFrame.mvbMoving[i])
+            vMovedBefore.push_back(n);
+        else
+            vLeft.push_back(n);
+    }
+
+    const cv::Mat K = (cv::Mat_<double>(3,3) << fx, 0, cx, 0, fy, cy, 0, 0, 1);
+    const auto motion = [&](const std::vector<int> &vFrom, int nLeast, Eigen::Matrix3f &R, Eigen::Vector3f &t, std::vector<int> &vAgree)
+    {
+        vAgree.clear();
+        if(static_cast<int>(vFrom.size())<nLeast)
+            return false;
+        std::vector<cv::Point3f> vPoints;
+        std::vector<cv::Point2f> vPixels;
+        for(int n : vFrom)
+        {
+            vPoints.push_back(vAllPoints[n]);
+            vPixels.push_back(vAllPixels[n]);
+        }
+        cv::Mat rvec, tvec, Rcv;
+        std::vector<int> vInliers;
+        if(!cv::solvePnPRansac(vPoints, vPixels, K, cv::noArray(), rvec, tvec, false, 100, kReprojectionPx, 0.99, vInliers) ||
+           static_cast<int>(vInliers.size())<nLeast)
+            return false;
+        cv::Rodrigues(rvec, Rcv);
+        for(int r=0; r<3; r++)
+        {
+            for(int c=0; c<3; c++)
+                R(r,c) = static_cast<float>(Rcv.at<double>(r,c));
+            t(r) = static_cast<float>(tvec.at<double>(r));
+        }
+        for(int i : vInliers)
+            vAgree.push_back(vFrom[i]);
+        return true;
+    };
+    const auto without = [](const std::vector<int> &vFrom, const std::vector<int> &vTaken)
+    {
+        std::vector<int> vRest;
+        std::set<int> sTaken(vTaken.begin(), vTaken.end());
+        for(int n : vFrom)
+            if(!sTaken.count(n))
+                vRest.push_back(n);
+        return vRest;
+    };
+
+    bool bFound = false;
+    std::vector<int> vMovers, vOwn;
+    Eigen::Matrix3f R;
+    Eigen::Vector3f t;
+    for(int nTry=0; nTry<kTries && !bFound; nTry++)
+    {
+        std::vector<int> vAgree;
+        if(!motion(vLeft, kLeastInliers, R, t, vAgree))
+            break;
+        const float apart = Eigen::AngleAxisf(R.transpose()*Rgyro).angle();
+        const float fdt = static_cast<float>(dt);
+        const bool bStep = bBefore ? (t-tBefore).norm()<=kMostChange*fdt*fdt+kStepSlackM : t.norm()<=kMostSpeed*fdt+0.1f;
+        vLeft = without(vLeft, vAgree);
+        if(apart<=kTurnSlackRad+kTurnShare*turned && bStep)
+        {
+            bFound = true;
+            nHeld = static_cast<int>(vAgree.size());
+            vOwn = vAgree;
+        }
+        else
+            vMovers.insert(vMovers.end(), vAgree.begin(), vAgree.end());
+    }
+    if(!bFound)
+        return false;
+    Tstep = Sophus::SE3f(Eigen::Quaternionf(R).normalized(), t);
+    if(!mbMaskMovers)
+        return true;
+
+    const auto moved = [&](int n)
+    {
+        const Eigen::Vector3f p = R * Eigen::Vector3f(vAllPoints[n].x, vAllPoints[n].y, vAllPoints[n].z) + t;
+        if(p.z()<=0.1f)
+            return false;
+        const float du = fx*p.x()/p.z()+cx-vAllPixels[n].x, dv = fy*p.y()/p.z()+cy-vAllPixels[n].y;
+        return du*du+dv*dv>kMovedPx*kMovedPx;
+    };
+    for(int n : vMovedBefore)
+        if(moved(n))
+            vMovers.push_back(n);
+    {
+        Eigen::Matrix3f Rm;
+        Eigen::Vector3f tm;
+        std::vector<int> vAgree;
+        if(motion(vLeft, kLeastMover, Rm, tm, vAgree))
+        {
+            int nMoved = 0;
+            for(int n : vAgree)
+                nMoved += moved(n);
+            if(2*nMoved>static_cast<int>(vAgree.size()))
+                vMovers.insert(vMovers.end(), vAgree.begin(), vAgree.end());
+        }
+    }
+    if(static_cast<int>(vMovers.size())<kLeastMover)
+        return true;
+
+    const int kShrink = 2, kRegion = 12;
+    cv::Mat small;
+    cv::resize(mImGray, small, cv::Size(), 1.0/kShrink, 1.0/kShrink, cv::INTER_AREA);
+    cv::Ptr<cv::ximgproc::SuperpixelSLIC> slic = cv::ximgproc::createSuperpixelSLIC(small, cv::ximgproc::SLICO, kRegion);
+    slic->iterate(4);
+    cv::Mat labels;
+    slic->getLabels(labels);
+    const int nRegions = slic->getNumberOfSuperpixels();
+    const auto region = [&](const cv::Point2f &pt)
+    {
+        const int x = std::min(std::max(static_cast<int>(pt.x/kShrink), 0), labels.cols-1);
+        const int y = std::min(std::max(static_cast<int>(pt.y/kShrink), 0), labels.rows-1);
+        return labels.at<int>(y, x);
+    };
+    std::vector<int> vMoving(nRegions, 0), vStill(nRegions, 0);
+    std::set<int> sMovers(vMovers.begin(), vMovers.end());
+    for(size_t n=0; n<vAllAt.size(); n++)
+    {
+        const int at = region(vAllPixels[n]);
+        if(sMovers.count(static_cast<int>(n)))
+            vMoving[at]++;
+        else
+            vStill[at]++;
+    }
+    std::vector<char> vbMoves(nRegions, 0), vbBeside(nRegions, 0);
+    for(int r=0; r<nRegions; r++)
+        vbMoves[r] = vMoving[r]>0 && vMoving[r]>vStill[r];
+    for(int y=0; y<labels.rows-1; y++)
+        for(int x=0; x<labels.cols-1; x++)
+        {
+            const int a = labels.at<int>(y, x), right = labels.at<int>(y, x+1), below = labels.at<int>(y+1, x);
+            if(a!=right && vbMoves[a]!=vbMoves[right])
+                vbBeside[vbMoves[a] ? right : a] = 1;
+            if(a!=below && vbMoves[a]!=vbMoves[below])
+                vbBeside[vbMoves[a] ? below : a] = 1;
+        }
+    for(int r=0; r<nRegions; r++)
+        if(vbBeside[r] && vStill[r]==0)
+            vbMoves[r] = 1;
+    if(mCurrentFrame.mvbMoving.empty())
+        mCurrentFrame.mvbMoving.assign(mCurrentFrame.N, false);
+    for(int i=0; i<mCurrentFrame.N; i++)
+        if(!mCurrentFrame.mvbMoving[i] && vbMoves[region(mCurrentFrame.mvKeysUn[i].pt)])
+        {
+            mCurrentFrame.mvbMoving[i] = true;
+            mnMovingPoints++;
+        }
+    return true;
+}
+
+void Tracking::MarkMoving()
+{
+    mnMovingPoints = 0;
+    mCurrentFrame.mvbMoving.clear();
+    if(mMovingMask.empty() || mImGray.empty())
+        return;
+    const float right = static_cast<float>(mMovingMask.cols)/mImGray.cols, down = static_cast<float>(mMovingMask.rows)/mImGray.rows;
+    mCurrentFrame.mvbMoving.assign(mCurrentFrame.N, false);
+    for(int i=0; i<mCurrentFrame.N; i++)
+    {
+        const cv::Point2f &pt = mCurrentFrame.mvKeysUn[i].pt;
+        const int x = std::min(std::max(static_cast<int>(pt.x*right), 0), mMovingMask.cols-1);
+        const int y = std::min(std::max(static_cast<int>(pt.y*down), 0), mMovingMask.rows-1);
+        if(mMovingMask.at<unsigned char>(y, x))
+        {
+            mCurrentFrame.mvbMoving[i] = true;
+            mnMovingPoints++;
+        }
+    }
+}
+
 bool Tracking::NeedNewKeyFrame()
 {
     if((mSensor == System::IMU_MONOCULAR || mSensor == System::IMU_STEREO || mSensor == System::IMU_RGBD) && !mpAtlas->GetCurrentMap()->isImuInitialized())
@@ -3468,7 +3763,7 @@ void Tracking::CreateNewKeyFrame()
         for(int i=0; i<N; i++)
         {
             float z = mCurrentFrame.mvDepth[i];
-            if(z>0)
+            if(z>0 && !(!mCurrentFrame.mvbMoving.empty() && mCurrentFrame.mvbMoving[i]))
             {
                 vDepthIdx.push_back(make_pair(z,i));
             }

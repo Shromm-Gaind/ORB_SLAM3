@@ -186,6 +186,14 @@ target_include_directories(test_StereoDepth PRIVATE ${HYBRID_MODULE_DIR}/include
 target_link_libraries(test_StereoDepth PRIVATE ${HYBRID_GTEST_LIBS})
 add_test(NAME StereoDepth COMMAND test_StereoDepth)
 
+# ---- The outline of what moves (standard library only)
+add_executable(test_MoverOutline
+    test_MoverOutline.cc
+    ${HYBRID_MODULE_DIR}/src/MoverOutline.cc)
+target_include_directories(test_MoverOutline PRIVATE ${HYBRID_MODULE_DIR}/include)
+target_link_libraries(test_MoverOutline PRIVATE ${HYBRID_GTEST_LIBS})
+add_test(NAME MoverOutline COMMAND test_MoverOutline)
+
 # ---- The matcher's SYCL (GPU) backend against the CPU one. Off unless asked for:
 #        cmake .. -DORB_SLAM3_STEREO_SYCL=ON -DAdaptiveCpp_DIR=<acpp prefix>/lib/cmake/AdaptiveCpp
 #      The tests skip themselves on a machine with no GPU.

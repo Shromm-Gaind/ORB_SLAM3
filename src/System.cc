@@ -1637,6 +1637,41 @@ int System::GetTrackingState()
     return mTrackingState;
 }
 
+void System::SetStereoOdometry(bool on)
+{
+    mpTracker->mbStereoOdometry = on;
+}
+
+void System::SetMoverMasking(bool on)
+{
+    mpTracker->mbMaskMovers = on;
+}
+
+void System::SetMovingMask(const cv::Mat &mask)
+{
+    mpTracker->mMovingMask = mask;
+}
+
+int System::GetMovingPoints()
+{
+    return mpTracker->GetMovingPoints();
+}
+
+bool System::GetOdometryUsed()
+{
+    return mpTracker->GetOdometryUsed();
+}
+
+int System::GetOdometryInliers()
+{
+    return mpTracker->GetOdometryInliers();
+}
+
+int System::GetMatchesInliers()
+{
+    return mpTracker->GetMatchesInliers();
+}
+
 vector<MapPoint*> System::GetTrackedMapPoints()
 {
     unique_lock<mutex> lock(mMutexState);
