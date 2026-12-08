@@ -180,3 +180,53 @@ TEST(StereoDepthSycl, LevelsOutOfRangeAreDeclined)
     EXPECT_FALSE(gpu->sgm(p.left.data(), p.right.data(), 64, 16, 1, 0, false, l.data(), r.data()));
     EXPECT_FALSE(gpu->sgm(p.left.data(), p.right.data(), 64, 16, stereo::kMostLevels + 1, 0, false, l.data(), r.data()));
 }
+
+TEST(StereoDepthSycl, AWindowedSearchGivesTheCpusDisparitiesBitForBit)
+{
+    std::unique_ptr<StereoBackend> gpu = make_sycl_stereo_backend();
+    if (!gpu)
+        GTEST_SKIP() << "no GPU";
+    std::unique_ptr<StereoBackend> cpu = make_cpu_stereo_backend();
+    const Case c = kCases[0];
+    const Pair p = banded(c.width, c.height, c.near, c.far);
+    const StereoWindow windows[] = {{0, 0, c.width, c.height}, {101, 13, 150, 61}};
+    for (const StereoWindow& window : windows)
+    {
+        std::vector<std::int16_t> lowest(static_cast<std::size_t>(window.width) * static_cast<std::size_t>(window.height));
+        for (int y = 0; y < window.height; ++y)
+            for (int x = 0; x < window.width; ++x)
+            {
+                const bool near = window.y + y >= c.height / 3 && window.y + y < 2 * c.height / 3;
+                lowest[static_cast<std::size_t>(y) * static_cast<std::size_t>(window.width) + static_cast<std::size_t>(x)] =
+                    static_cast<std::int16_t>(near ? c.levels - stereo::kWindowLevels : (x % 7));
+            }
+        for (int wide = 0; wide < 2; ++wide)
+        {
+            std::vector<float> cl(p.left.size(), 7.0f), cr(cl), gl(cl), gr(cl);
+            ASSERT_TRUE(cpu->sgm_windowed(p.left.data(), p.right.data(), c.width, c.height, c.levels, wide ? 3 : 0, wide != 0,
+                                          window, lowest.data(), cl.data(), cr.data()));
+            ASSERT_TRUE(gpu->sgm_windowed(p.left.data(), p.right.data(), c.width, c.height, c.levels, wide ? 3 : 0, wide != 0,
+                                          window, lowest.data(), gl.data(), gr.data()));
+            std::size_t matched = 0;
+            for (float d : cl)
+                matched += std::isfinite(d) && d != 7.0f;
+            EXPECT_GT(matched, static_cast<std::size_t>(window.width) * static_cast<std::size_t>(window.height) / 2);
+            EXPECT_EQ(differing(cl, gl), 0u) << window.width << "x" << window.height << (wide ? " 8 paths" : " 5 paths");
+            EXPECT_EQ(differing(cr, gr), 0u) << window.width << "x" << window.height << (wide ? " 8 paths" : " 5 paths");
+        }
+    }
+}
+
+TEST(StereoDepthSycl, AWindowOutsideThePictureIsDeclined)
+{
+    std::unique_ptr<StereoBackend> gpu = make_sycl_stereo_backend();
+    if (!gpu)
+        GTEST_SKIP() << "no GPU";
+    const Pair p = banded(96, 40, 5.0f, 2.0f);
+    std::vector<float> l(p.left.size()), r(l.size());
+    std::vector<std::int16_t> lowest(p.left.size(), 0);
+    EXPECT_FALSE(gpu->sgm_windowed(p.left.data(), p.right.data(), 96, 40, 40, 0, false, StereoWindow{80, 0, 32, 40},
+                                   lowest.data(), l.data(), r.data()));
+    EXPECT_FALSE(gpu->sgm_windowed(p.left.data(), p.right.data(), 96, 40, 9, 0, false, StereoWindow{0, 0, 96, 40},
+                                   lowest.data(), l.data(), r.data()));
+}

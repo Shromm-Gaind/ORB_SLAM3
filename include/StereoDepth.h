@@ -26,6 +26,9 @@
 //
 //   census transform -> semi-global matching along 5 or 8 paths
 //   -> uniqueness + left-right check, sub-pixel by a parabola
+//      (optionally coarse to fine: the whole range searched on the picture
+//      halved once or more, then a few disparities about that answer at
+//      each larger size, over the whole picture or only a fovea of it)
 //   -> small isolated patches ("specks") removed
 //   -> optionally refined below a pixel by TV-L1 flow kept to the row,
 //      run both ways and kept where the two agree
@@ -59,6 +62,24 @@ struct StereoConfig {
     int census_slack = 0;
     // Refine the matched disparity below a pixel with TV-L1 flow.
     bool refine = true;
+    // Search the whole range at half size, then at full size only
+    // stereo::kWindowLevels disparities about twice what that found. The
+    // cost volume is several times smaller for much the same disparities.
+    bool coarse_to_fine = false;
+    // With coarse_to_fine, how many times the picture is halved before the
+    // whole range is searched; each size above that searches a window. Fewer
+    // are used where the range is too short for them.
+    int pyramid = 1;
+    // With coarse_to_fine, the part of each side of what the size below it
+    // searched that each size searches, about where the matcher is told to
+    // look; the rest keeps the coarser answer. 1 is the whole picture; at
+    // 0.5 every size searches as many pixels, a column down the pyramid.
+    float fovea = 1.0f;
+};
+
+// A rectangle of a picture, in pixels.
+struct StereoWindow {
+    int x = 0, y = 0, width = 0, height = 0;
 };
 
 // The two stages worth running on a GPU. Images are 8-bit grey, row-major,
@@ -74,6 +95,18 @@ public:
     // done (the caller then uses the CPU).
     virtual bool sgm(const std::uint8_t* left, const std::uint8_t* right, int width, int height, int levels,
                      int census_slack, bool eight_paths, float* left_disparity, float* right_disparity) = 0;
+
+    // The same inside `window`, searching at each of its pixels only the
+    // stereo::kWindowLevels disparities from lowest[] (row-major over the
+    // window) upward. Both disparities are width x height and are written
+    // over inside the window alone, and not where the other eye's pixel
+    // lies outside it. Returns false if it could not be done.
+    virtual bool sgm_windowed(const std::uint8_t* left, const std::uint8_t* right, int width, int height, int levels,
+                              int census_slack, bool eight_paths, const StereoWindow& window,
+                              const std::int16_t* lowest, float* left_disparity, float* right_disparity)
+    {
+        return false;
+    }
 
     // Refine in place the flow along the row from image `from` to image
     // `to` (pixels; negative is leftwards). Returns false if it could not.
@@ -91,6 +124,22 @@ namespace stereo {
 
 // The most disparity levels a matcher searches.
 constexpr int kMostLevels = 1024;
+
+// The disparities a windowed search covers at each pixel.
+constexpr int kWindowLevels = 32;
+
+// A picture at half its size each way, each pixel the mean of four.
+void halved(const std::uint8_t* picture, int width, int height, std::vector<std::uint8_t>& half);
+
+// A half-size disparity at full size: each pixel twice its half-size one's.
+void doubled(const std::vector<float>& half, int half_width, int width, int height, std::vector<float>& full);
+
+// Where a windowed search looks at each pixel of `window`: the lowest of
+// kWindowLevels disparities about twice the half-size disparity there, its
+// gaps filled from the farther side, and midway between the least and the
+// most of its neighbours where they differ by less than the window holds.
+void search_windows(const std::vector<float>& half_disparity, int half_width, int levels, const StereoWindow& window,
+                    std::vector<std::int16_t>& lowest);
 
 // Remove patches of fewer than 150 pixels whose disparity stands apart
 // from their surroundings by more than a pixel.
@@ -125,6 +174,14 @@ public:
     // pair has none or the depth falls outside [min_depth_m, max_depth_m].
     const std::vector<float>& depth(const std::uint8_t* left, const std::uint8_t* right);
 
+    // Where the fovea is centred from now on, in pixels of the picture; it
+    // is kept inside the picture. The picture's centre until told.
+    void look_at(float x, float y);
+    // The part of the picture the last match searched at full size.
+    const StereoWindow& fovea() const noexcept { return window_; }
+    // How many times the last match halved the picture.
+    int halvings() const noexcept { return static_cast<int>(sizes_.size()); }
+
     int width() const noexcept { return width_; }
     int height() const noexcept { return height_; }
     int levels() const noexcept { return levels_; }
@@ -138,6 +195,20 @@ private:
     std::unique_ptr<StereoBackend> device_;
     std::unique_ptr<StereoBackend> cpu_;
     const char* last_backend_ = "cpu";
+    bool match(const std::uint8_t* left, const std::uint8_t* right);
+    bool match_coarse_to_fine(const std::uint8_t* left, const std::uint8_t* right);
+
+    // The picture at one size of the pyramid, and what is found there.
+    struct Size {
+        int width = 0, height = 0, levels = 0;
+        std::vector<std::uint8_t> picture[2];
+        std::vector<float> eyes[2];
+    };
+
+    float look_x_, look_y_;
+    StereoWindow window_;
+    std::vector<Size> sizes_;
+    std::vector<std::int16_t> lowest_;
     std::vector<float> eyes_[2], flows_[2], disparity_, depth_;
 };
 

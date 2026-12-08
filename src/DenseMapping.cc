@@ -222,6 +222,13 @@ bool DenseMapping::LoadConfig(const std::string& strSettingsFile, dense_mapping:
         int refine = cfg.stereo_refine ? 1 : 0;
         readOptional(fs, "DenseMapping.stereo.refine", refine);
         cfg.stereo_refine = refine != 0;
+        int coarseToFine = cfg.stereo_coarse_to_fine ? 1 : 0;
+        readOptional(fs, "DenseMapping.stereo.coarseToFine", coarseToFine);
+        cfg.stereo_coarse_to_fine = coarseToFine != 0;
+        readOptional(fs, "DenseMapping.stereo.pyramid", cfg.stereo_pyramid);
+        cfg.stereo_pyramid = std::min(6, std::max(1, cfg.stereo_pyramid));
+        readOptional(fs, "DenseMapping.stereo.fovea", cfg.stereo_fovea);
+        cfg.stereo_fovea = std::min(1.0f, std::max(0.1f, cfg.stereo_fovea));
         readOptional(fs, "DenseMapping.stereo.backlog", cfg.stereo_backlog);
         {
             cv::FileNode node = fs["DenseMapping.stereo.backend"];
@@ -456,6 +463,9 @@ void DenseMapping::MatchStereo(Pending& p)
         cfg.eight_paths = mCfg.stereo_eight_paths;
         cfg.census_slack = mCfg.stereo_census_slack;
         cfg.refine = mCfg.stereo_refine;
+        cfg.coarse_to_fine = mCfg.stereo_coarse_to_fine;
+        cfg.pyramid = mCfg.stereo_pyramid;
+        cfg.fovea = mCfg.stereo_fovea;
         std::unique_ptr<dense_mapping::StereoBackend> device;
         if (mCfg.stereo_backend == "sycl")
         {
@@ -469,8 +479,13 @@ void DenseMapping::MatchStereo(Pending& p)
                                                        s.min_depth_m, s.max_depth_m, cfg, std::move(device)));
         std::cout << "[Dense]   sensor " << (p.sensor + 1) << ": stereo matcher on " << where << ", "
                   << p.pair.width << "x" << p.pair.height << ", " << matcher->levels() << " disparity levels, "
-                  << (cfg.eight_paths ? 8 : 5) << " paths" << (cfg.refine ? ", TV-L1 refined" : "") << std::endl;
+                  << (cfg.eight_paths ? 8 : 5) << " paths" << (cfg.refine ? ", TV-L1 refined" : "");
+        if (cfg.coarse_to_fine)
+            std::cout << ", coarse to fine over up to " << cfg.pyramid << " halvings with a fovea of " << cfg.fovea
+                      << " of each side";
+        std::cout << std::endl;
     }
+    matcher->look_at(s.K.cx + s.K.fx * mLookRight.load(), s.K.cy + s.K.fy * mLookDown.load());
     const Timing::TimePoint tStart = Timing::Now();
     const std::vector<float>& depth = matcher->depth(p.pair.left.data(), p.pair.right.data());
     Timing::Add(Timing::DENSE_STEREO, Timing::MsSince(tStart));
@@ -483,6 +498,12 @@ void DenseMapping::MatchStereo(Pending& p)
     frame.fb = p.frame.fb;
     p.frame = std::move(frame);
     p.pair = StereoPair();
+}
+
+void DenseMapping::LookAt(float right, float down)
+{
+    mLookRight = right;
+    mLookDown = down;
 }
 
 void DenseMapping::PushFramePose(double timestamp, const Sophus::SE3f& Tcw)

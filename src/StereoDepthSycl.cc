@@ -38,6 +38,7 @@
 #include <cstdio>
 #include <limits>
 #include <string>
+#include <vector>
 
 namespace dense_mapping {
 namespace {
@@ -49,6 +50,8 @@ constexpr int kNoMatch = -1;
 constexpr float kTau = 0.25f, kLambda = 0.15f, kTheta = 0.3f, kCubic = -0.75f;
 constexpr int kWarps = 2, kMedians = 3, kSteps = 10;
 constexpr int kMedianReach = 2, kMedianWindow = 25;
+constexpr int kLanes = stereo::kWindowLevels;
+constexpr float kLeft = -1.0f;
 
 inline int lesser(int a, int b) { return a < b ? a : b; }
 inline int greater(int a, int b) { return a > b ? a : b; }
@@ -89,7 +92,10 @@ class SyclBackend final : public StereoBackend {
 public:
     explicit SyclBackend(const sycl::device& device)
         : q_(device, sycl::property::queue::in_order()),
-          name_("sycl: " + device.get_info<sycl::info::device::name>()) {}
+          name_("sycl: " + device.get_info<sycl::info::device::name>()) {
+        const std::vector<std::size_t> sizes = device.get_info<sycl::info::device::sub_group_sizes>();
+        warps_ = sizes.size() == 1 && sizes[0] == static_cast<std::size_t>(kLanes);
+    }
 
     ~SyclBackend() override {
         try {
@@ -98,7 +104,7 @@ public:
         }
         Room* rooms[] = {&grey_[0], &grey_[1], &census_[0], &census_[1], &total_, &winner_, &right_best_,
                          &agreed_, &disparity_[0], &disparity_[1], &image_[0], &image_[1], &slope_,
-                         &warped_slope_, &grad_, &rho_, &flow_, &median_, &across_, &down_};
+                         &warped_slope_, &grad_, &rho_, &flow_, &median_, &across_, &down_, &lowest_, &right_pack_};
         for (Room* room : rooms)
             if (room->at) sycl::free(room->at, q_);
     }
@@ -113,6 +119,22 @@ public:
                        right_disparity);
         } catch (const std::exception& e) {
             Complain("sgm", e.what());
+            return false;
+        }
+    }
+
+    bool sgm_windowed(const std::uint8_t* left, const std::uint8_t* right, int width, int height, int levels,
+                      int census_slack, bool eight_paths, const StereoWindow& window, const std::int16_t* lowest,
+                      float* left_disparity, float* right_disparity) override {
+        if (!warps_ || width <= 0 || height <= 0 || levels < kLanes || levels > stereo::kMostLevels ||
+            window.width <= 0 || window.height <= 0 || window.x < 0 || window.y < 0 ||
+            window.x + window.width > width || window.y + window.height > height)
+            return false;
+        try {
+            return SgmWindowed(left, right, width, height, levels, census_slack, eight_paths, window, lowest,
+                               left_disparity, right_disparity);
+        } catch (const std::exception& e) {
+            Complain("windowed sgm", e.what());
             return false;
         }
     }
@@ -150,38 +172,19 @@ private:
             return false;
 
         const sycl::range<2> picture(static_cast<std::size_t>(height), static_cast<std::size_t>(width));
-        const std::uint8_t* pictures[2] = {left, right};
-        for (int side = 0; side < 2; ++side) {
-            q_.memcpy(grey[side], pictures[side], pixels);
-            const std::uint8_t* g = grey[side];
-            std::uint64_t* c = census[side];
-            q_.parallel_for(picture, [=](sycl::id<2> id) {
-                const int y = static_cast<int>(id[0]), x = static_cast<int>(id[1]);
-                const int centre = g[y * width + x];
-                std::uint64_t bits = 0;
-                for (int dy = -kReachDown; dy <= kReachDown; ++dy) {
-                    const int row = lesser(greater(y + dy, 0), height - 1) * width;
-                    for (int dx = -kReachAcross; dx <= kReachAcross; ++dx) {
-                        if (dx == 0 && dy == 0) continue;
-                        const int across = x + dx;
-                        bits <<= 1;
-                        if (across >= 0 && across < width && g[row + across] + slack < centre) bits |= 1;
-                    }
-                }
-                c[y * width + x] = bits;
-            });
-        }
-        q_.memset(total, 0, pixels * static_cast<std::size_t>(levels) * sizeof(std::uint16_t));
+        Census(left, grey[0], census[0], width, height, slack);
+        Census(right, grey[1], census[1], width, height, slack);
 
         // One work-group a path's line, one work-item a disparity: the line
         // walked a pixel at a time, each pixel's path costs from the one
-        // before, added to its sums.
+        // before, added to its sums (the first path's begin them).
         static const int directions[8][2] = {{1, 0}, {-1, 0}, {0, 1}, {1, 1}, {-1, 1}, {0, -1}, {1, -1}, {-1, -1}};
         const std::size_t items = static_cast<std::size_t>((levels + 31) / 32 * 32);
         const std::uint64_t* cl = census[0];
         const std::uint64_t* cr = census[1];
         for (int i = 0; i < (eight_paths ? 8 : 5); ++i) {
             const int dx = directions[i][0], dy = directions[i][1];
+            const bool begins = i == 0;
             const std::size_t lines =
                 static_cast<std::size_t>(dy == 0 ? height : (dx == 0 ? width : width + height - 1));
             q_.submit([&](sycl::handler& h) {
@@ -220,7 +223,7 @@ private:
                             std::uint16_t& sum =
                                 total[static_cast<std::size_t>(at) * static_cast<std::size_t>(levels) +
                                       static_cast<std::size_t>(k)];
-                            sum = static_cast<std::uint16_t>(sum + value);
+                            sum = static_cast<std::uint16_t>(begins ? value : sum + value);
                         }
                         sycl::group_barrier(group);
                         if (searched) previous[k + 1] = static_cast<std::uint16_t>(value);
@@ -301,6 +304,191 @@ private:
         q_.memcpy(left_out, dl, pixels * sizeof(float));
         q_.memcpy(right_out, dr, pixels * sizeof(float));
         q_.wait_and_throw();
+        return true;
+    }
+
+    // Each pixel's census: a bit for each neighbour in the window darker than it by more than the slack.
+    void Census(const std::uint8_t* picture, std::uint8_t* g, std::uint64_t* c, int width, int height, int slack) {
+        q_.memcpy(g, picture, static_cast<std::size_t>(width) * static_cast<std::size_t>(height));
+        q_.parallel_for(sycl::range<2>(static_cast<std::size_t>(height), static_cast<std::size_t>(width)),
+                        [=](sycl::id<2> id) {
+            const int y = static_cast<int>(id[0]), x = static_cast<int>(id[1]);
+            const int centre = g[y * width + x];
+            std::uint64_t bits = 0;
+            for (int dy = -kReachDown; dy <= kReachDown; ++dy) {
+                const int row = lesser(greater(y + dy, 0), height - 1) * width;
+                for (int dx = -kReachAcross; dx <= kReachAcross; ++dx) {
+                    if (dx == 0 && dy == 0) continue;
+                    const int across = x + dx;
+                    bits <<= 1;
+                    if (across >= 0 && across < width && g[row + across] + slack < centre) bits |= 1;
+                }
+            }
+            c[y * width + x] = bits;
+        });
+    }
+
+    bool SgmWindowed(const std::uint8_t* left, const std::uint8_t* right, int width, int height, int levels,
+                     int slack, bool eight_paths, const StereoWindow& window, const std::int16_t* lowest_host,
+                     float* left_out, float* right_out) {
+        const std::size_t pixels = static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
+        const int rw = window.width, rh = window.height, x0 = window.x, y0 = window.y;
+        const std::size_t inside = static_cast<std::size_t>(rw) * static_cast<std::size_t>(rh);
+        std::uint8_t* grey[2] = {grey_[0].of<std::uint8_t>(q_, pixels), grey_[1].of<std::uint8_t>(q_, pixels)};
+        std::uint64_t* census[2] = {census_[0].of<std::uint64_t>(q_, pixels),
+                                    census_[1].of<std::uint64_t>(q_, pixels)};
+        std::int16_t* lowest = lowest_.of<std::int16_t>(q_, inside);
+        std::uint16_t* total = total_.of<std::uint16_t>(q_, inside * kLanes);
+        int* winner = winner_.of<int>(q_, inside);
+        std::uint32_t* right_pack = right_pack_.of<std::uint32_t>(q_, inside);
+        int* agreed = agreed_.of<int>(q_, inside);
+        float* dl = disparity_[0].of<float>(q_, inside);
+        float* dr = disparity_[1].of<float>(q_, inside);
+        if (!grey[0] || !grey[1] || !census[0] || !census[1] || !lowest || !total || !winner || !right_pack ||
+            !agreed || !dl || !dr)
+            return false;
+
+        Census(left, grey[0], census[0], width, height, slack);
+        Census(right, grey[1], census[1], width, height, slack);
+        q_.memcpy(lowest, lowest_host, inside * sizeof(std::int16_t));
+        q_.memset(right_pack, 0xFF, inside * sizeof(std::uint32_t));
+
+        static const int directions[8][2] = {{1, 0}, {-1, 0}, {0, 1}, {1, 1}, {-1, 1}, {0, -1}, {1, -1}, {-1, -1}};
+        const std::uint64_t* cl = census[0];
+        const std::uint64_t* cr = census[1];
+        for (int i = 0; i < (eight_paths ? 8 : 5); ++i) {
+            const int dx = directions[i][0], dy = directions[i][1];
+            const bool begins = i == 0;
+            const std::size_t lines = static_cast<std::size_t>(dy == 0 ? rh : (dx == 0 ? rw : rw + rh - 1));
+            q_.parallel_for(sycl::nd_range<1>(sycl::range<1>(lines * kLanes), sycl::range<1>(kLanes)),
+                            [=](sycl::nd_item<1> item) {
+                const sycl::sub_group warp = item.get_sub_group();
+                const int lane = static_cast<int>(item.get_local_id(0));
+                const int line = static_cast<int>(item.get_group(0));
+                int rx = dy == 0 ? (dx > 0 ? 0 : rw - 1) : (dx > 0 ? line - (rh - 1) : line);
+                int ry = dy == 0 ? line : (dy > 0 ? 0 : rh - 1);
+                const int steps = dy == 0 ? rw : rh;
+                bool started = false;
+                int previous = kWall, least = 0, last = 0;
+                for (int step = 0; step < steps; ++step, rx += dx, ry += dy) {
+                    if (rx < 0 || rx >= rw) continue;
+                    const int in = ry * rw + rx, x = x0 + rx, at = (y0 + ry) * width + x;
+                    const int low = lowest[in];
+                    int value = static_cast<int>(sycl::popcount(cl[at] ^ cr[at - lesser(x, low + lane)]));
+                    if (started) {
+                        const int from = lane + low - last;
+                        const unsigned wrap = static_cast<unsigned>(kLanes - 1);
+                        const int own = sycl::select_from_group(warp, previous, static_cast<unsigned>(from) & wrap);
+                        const int below =
+                            sycl::select_from_group(warp, previous, static_cast<unsigned>(from - 1) & wrap);
+                        const int above =
+                            sycl::select_from_group(warp, previous, static_cast<unsigned>(from + 1) & wrap);
+                        const int a = from >= 0 && from < kLanes ? own : kWall;
+                        const int b = from >= 1 && from <= kLanes ? below : kWall;
+                        const int c = from >= -1 && from < kLanes - 1 ? above : kWall;
+                        value += lesser(lesser(a, b + kSmallStep), lesser(c + kSmallStep, least + kLargeStep)) - least;
+                    }
+                    std::uint16_t& sum = total[static_cast<std::size_t>(in) * kLanes + static_cast<std::size_t>(lane)];
+                    sum = static_cast<std::uint16_t>(begins ? value : sum + value);
+                    previous = value;
+                    least = value;
+                    for (unsigned fold = 1; fold < static_cast<unsigned>(kLanes); fold <<= 1)
+                        least = lesser(least, sycl::permute_group_by_xor(warp, least, fold));
+                    last = low;
+                    started = true;
+                }
+            });
+        }
+
+        const sycl::range<2> part(static_cast<std::size_t>(rh), static_cast<std::size_t>(rw));
+        q_.parallel_for(part, [=](sycl::id<2> id) {
+            const int ry = static_cast<int>(id[0]), rx = static_cast<int>(id[1]);
+            const int in = ry * rw + rx, x = x0 + rx, low = lowest[in];
+            const std::uint16_t* sums = total + static_cast<std::size_t>(in) * kLanes;
+            int least = 0x10000, j = 0;
+            for (int i = 0; i < kLanes; ++i)
+                if (sums[i] < least) {
+                    least = sums[i];
+                    j = i;
+                }
+            const int k = low + j;
+            int kept = kNoMatch;
+            const bool off_the_window = (j == 0 && low > 0) || (j == kLanes - 1 && k < levels - 1);
+            if (x >= k + kSearchedAtLeast - 1 && !off_the_window) {
+                const int bar = least * 100 / (100 - kUniquenessPercent);
+                int within = 0, near = 0;
+                for (int i = 0; i < kLanes; ++i)
+                    if (sums[i] <= bar) {
+                        ++within;
+                        if (i - j <= 1 && j - i <= 1) ++near;
+                    }
+                if (within <= near) kept = k;
+            }
+            winner[in] = kept;
+            for (int i = 0; i < kLanes; ++i) {
+                const int to = rx - (low + i);
+                if (to < 0) continue;
+                const std::uint32_t packed =
+                    (static_cast<std::uint32_t>(sums[i]) << 16) | static_cast<std::uint32_t>(low + i);
+                sycl::atomic_ref<std::uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device> best(
+                    right_pack[ry * rw + to]);
+                best.fetch_min(packed);
+            }
+        });
+        q_.parallel_for(part, [=](sycl::id<2> id) {
+            const int ry = static_cast<int>(id[0]), rx = static_cast<int>(id[1]);
+            const int in = ry * rw + rx, k = winner[in];
+            agreed[in] = kNoMatch;
+            dl[in] = std::numeric_limits<float>::quiet_NaN();
+            if (k == kNoMatch) return;
+            if (rx - k < 0) {
+                dl[in] = kLeft;
+                return;
+            }
+            const std::uint32_t packed = right_pack[in - k];
+            if (packed == 0xFFFFFFFFu) return;
+            const int right = static_cast<int>(packed & 0xFFFFu);
+            if (right - k > kAgreementPx || k - right > kAgreementPx) return;
+            const int j = k - lowest[in];
+            const std::uint16_t* sums = total + static_cast<std::size_t>(in) * kLanes;
+            float fraction = 0.0f;
+            if (j > 0 && j + 1 < kLanes) {
+                const float before = sums[j - 1], after = sums[j + 1];
+                const float curve = before + after - 2.0f * static_cast<float>(sums[j]);
+                if (curve > 0.0f) fraction = (before - after) / (2.0f * curve);
+            }
+            agreed[in] = k;
+            dl[in] = static_cast<float>(k) + fraction;
+        });
+        q_.parallel_for(part, [=](sycl::id<2> id) {
+            const int ry = static_cast<int>(id[0]), rx = static_cast<int>(id[1]);
+            const int in = ry * rw + rx;
+            const std::uint32_t packed = right_pack[in];
+            float out = std::numeric_limits<float>::quiet_NaN();
+            if (packed != 0xFFFFFFFFu) {
+                const int k = static_cast<int>(packed & 0xFFFFu);
+                if (rx + k >= rw) {
+                    out = kLeft;
+                } else {
+                    const int back = agreed[in + k];
+                    if (back != kNoMatch && back - k <= kAgreementPx && k - back <= kAgreementPx)
+                        out = static_cast<float>(k);
+                }
+            }
+            dr[in] = out;
+        });
+        for (auto& eye : found_) eye.resize(inside);
+        q_.memcpy(found_[0].data(), dl, inside * sizeof(float));
+        q_.memcpy(found_[1].data(), dr, inside * sizeof(float));
+        q_.wait_and_throw();
+        float* outs[2] = {left_out, right_out};
+        for (int eye = 0; eye < 2; ++eye)
+            for (int ry = 0; ry < rh; ++ry) {
+                const float* from = found_[eye].data() + static_cast<std::size_t>(ry) * rw;
+                float* to = outs[eye] + static_cast<std::size_t>(y0 + ry) * width + x0;
+                for (int rx = 0; rx < rw; ++rx)
+                    if (from[rx] != kLeft) to[rx] = from[rx];
+            }
         return true;
     }
 
@@ -417,9 +605,11 @@ private:
 
     sycl::queue q_;
     std::string name_;
-    bool complained_ = false;
+    bool complained_ = false, warps_ = false;
     Room grey_[2], census_[2], total_, winner_, right_best_, agreed_, disparity_[2];
     Room image_[2], slope_, warped_slope_, grad_, rho_, flow_, median_, across_, down_;
+    Room lowest_, right_pack_;
+    std::vector<float> found_[2];
 };
 
 } // namespace

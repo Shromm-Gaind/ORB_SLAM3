@@ -266,3 +266,98 @@ TEST(StereoDepth, AFlowAPixelOutSettlesOnTheShiftBetweenThePictures)
     }
     EXPECT_GT(close, inner * 9 / 10);
 }
+
+TEST(StereoDepth, CoarseToFineMatchesTheSquareToo)
+{
+    const Scene s = scene(240, 120, 6, 20);
+    StereoConfig cfg;
+    cfg.eight_paths = true;
+    cfg.census_slack = 3;
+    cfg.refine = false;
+    cfg.coarse_to_fine = true;
+    StereoMatcher m(s.width, s.height, 40.0f, 1.0f, 100.0f, cfg);
+    ASSERT_GT(m.levels(), stereo::kWindowLevels);
+    expectSquareMatched(s, m.disparity(s.left.data(), s.right.data()), 1.0f);
+    EXPECT_EQ(m.fovea().width, s.width);
+    EXPECT_EQ(m.fovea().height, s.height);
+}
+
+TEST(StereoDepth, TheFoveaFollowsWhereItIsToldToLookAndStaysInsideThePicture)
+{
+    const Scene s = scene(240, 120, 6, 20);
+    StereoConfig cfg;
+    cfg.eight_paths = true;
+    cfg.census_slack = 3;
+    cfg.refine = false;
+    cfg.coarse_to_fine = true;
+    cfg.fovea = 0.5f;
+    StereoMatcher m(s.width, s.height, 40.0f, 1.0f, 100.0f, cfg);
+    expectSquareMatched(s, m.disparity(s.left.data(), s.right.data()), 1.0f);
+    EXPECT_EQ(m.fovea().width, 120);
+    EXPECT_EQ(m.fovea().height, 60);
+    EXPECT_EQ(m.fovea().x, 60);
+    EXPECT_EQ(m.fovea().y, 30);
+    m.look_at(150.0f, 60.0f);
+    expectSquareMatched(s, m.disparity(s.left.data(), s.right.data()), 1.0f);
+    EXPECT_EQ(m.fovea().x, 90);
+    m.look_at(1000.0f, -50.0f);
+    expectSquareMatched(s, m.disparity(s.left.data(), s.right.data()), 1.0f);
+    EXPECT_EQ(m.fovea().x, 120);
+    EXPECT_EQ(m.fovea().y, 0);
+}
+
+TEST(StereoDepth, ASearchWindowSitsAboutTwiceTheHalfSizeDisparityAndInsideTheLevels)
+{
+    const int hw = 40, hh = 20, levels = 100;
+    std::vector<float> half(static_cast<std::size_t>(hw) * hh, 20.0f);
+    half[5 * hw + 7] = std::numeric_limits<float>::quiet_NaN();
+    for (int y = 0; y < hh; ++y)
+        for (int x = 30; x < hw; ++x)
+            half[static_cast<std::size_t>(y) * hw + x] = 48.0f;
+    std::vector<std::int16_t> lowest;
+    const StereoWindow window{10, 4, 60, 30};
+    stereo::search_windows(half, hw, levels, window, lowest);
+    ASSERT_EQ(lowest.size(), 60u * 30u);
+    EXPECT_EQ(lowest[0], 40 - stereo::kWindowLevels / 2);
+    EXPECT_EQ(lowest[(10 - 4) * 60 + (14 - 10)], 40 - stereo::kWindowLevels / 2);
+    EXPECT_EQ(lowest[59], levels - stereo::kWindowLevels);
+}
+
+TEST(StereoDepth, AColumnDownThePyramidSearchesAsManyPixelsAtEachSizeAndStillMatchesTheSquare)
+{
+    const Scene s = scene(480, 240, 12, 40);
+    StereoConfig cfg;
+    cfg.eight_paths = true;
+    cfg.census_slack = 3;
+    cfg.refine = false;
+    cfg.coarse_to_fine = true;
+    cfg.pyramid = 2;
+    cfg.fovea = 0.5f;
+    StereoMatcher m(s.width, s.height, 80.0f, 1.0f, 100.0f, cfg);
+    ASSERT_EQ(m.levels(), 81);
+    expectSquareMatched(s, m.disparity(s.left.data(), s.right.data()), 2.0f);
+    EXPECT_EQ(m.halvings(), 2);
+    EXPECT_EQ(m.fovea().width, 120);
+    EXPECT_EQ(m.fovea().height, 60);
+    EXPECT_EQ(m.fovea().x, 180);
+    EXPECT_EQ(m.fovea().y, 90);
+    m.look_at(0.0f, 0.0f);
+    expectSquareMatched(s, m.disparity(s.left.data(), s.right.data()), 2.0f);
+    EXPECT_EQ(m.fovea().x, 0);
+    EXPECT_EQ(m.fovea().y, 0);
+}
+
+TEST(StereoDepth, APyramidIsNoDeeperThanTheRangeIsLong)
+{
+    const Scene s = scene(240, 120, 6, 20);
+    StereoConfig cfg;
+    cfg.eight_paths = true;
+    cfg.census_slack = 3;
+    cfg.refine = false;
+    cfg.coarse_to_fine = true;
+    cfg.pyramid = 4;
+    StereoMatcher m(s.width, s.height, 40.0f, 1.0f, 100.0f, cfg);
+    ASSERT_EQ(m.levels(), 41);
+    expectSquareMatched(s, m.disparity(s.left.data(), s.right.data()), 1.0f);
+    EXPECT_EQ(m.halvings(), 1);
+}

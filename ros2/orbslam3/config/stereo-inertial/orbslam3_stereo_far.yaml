@@ -205,6 +205,18 @@ DenseMapping.sensor1.depthSource: "stereo"
 DenseMapping.stereo.paths: 8
 DenseMapping.stereo.censusSlack: 3
 DenseMapping.stereo.refine: 1
+# Coarse to fine: the whole range searched on the picture halved `pyramid` times, then 32
+# disparities about that answer at each larger size. fovea is the part of each side of what the
+# size below searched that each size searches, about where the vehicle turns and what moves; at
+# 0.5 every size searches as many pixels, a column down the pyramid, and the rest keeps the
+# coarser answer. With 2 halvings tracking broke up in 1 drive of 4 past the oncoming truck, as
+# it did in 1 of 9 with 1, so it is 1 until more drives tell them apart; with 3 the far pair
+# loses a fifth of its depth at an eighth of its size.
+# The fovea is the map's alone: the watch on what moves matches its whole picture unless the
+# bridge is told otherwise (--movers-fovea)
+DenseMapping.stereo.coarseToFine: 1
+DenseMapping.stereo.pyramid: 1
+DenseMapping.stereo.fovea: 0.5
 DenseMapping.stereo.backend: "sycl"
 DenseMapping.sensor2.depthSource: "stereo"
 

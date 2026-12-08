@@ -135,6 +135,150 @@ public:
         return true;
     }
 
+    bool sgm_windowed(const std::uint8_t* left, const std::uint8_t* right, int width, int height, int levels,
+                      int census_slack, bool eight_paths, const StereoWindow& window, const std::int16_t* lowest,
+                      float* left_disparity, float* right_disparity) override
+    {
+        const int n = stereo::kWindowLevels, rw = window.width, rh = window.height, x0 = window.x, y0 = window.y;
+        if (width < 1 || height < 1 || levels < n || levels > stereo::kMostLevels || rw < 1 || rh < 1 || x0 < 0 ||
+            y0 < 0 || x0 + rw > width || y0 + rh > height)
+            return false;
+        width_ = width;
+        height_ = height;
+        census(left, census_slack, census_[0]);
+        census(right, census_slack, census_[1]);
+        const std::size_t inside = static_cast<std::size_t>(rw) * rh;
+        sums_.assign(inside * n, 0);
+
+        static const int directions[8][2] = {{1, 0}, {-1, 0}, {0, 1}, {1, 1}, {-1, 1}, {0, -1}, {1, -1}, {-1, -1}};
+        for (int i = 0; i < (eight_paths ? 8 : 5); ++i)
+        {
+            const int dx = directions[i][0], dy = directions[i][1];
+            const int lines = dy == 0 ? rh : (dx == 0 ? rw : rw + rh - 1);
+            for (int line = 0; line < lines; ++line)
+            {
+                int rx = dy == 0 ? (dx > 0 ? 0 : rw - 1) : (dx > 0 ? line - (rh - 1) : line);
+                int ry = dy == 0 ? line : (dy > 0 ? 0 : rh - 1);
+                const int steps = dy == 0 ? rw : rh;
+                std::uint16_t before[stereo::kWindowLevels], here[stereo::kWindowLevels];
+                std::uint16_t *previous = before, *out = here;
+                bool started = false;
+                int least = 0, last = 0;
+                for (int step = 0; step < steps; ++step, rx += dx, ry += dy)
+                {
+                    if (rx < 0 || rx >= rw)
+                        continue;
+                    const std::size_t in = static_cast<std::size_t>(ry) * rw + rx;
+                    const int x = x0 + rx, low = lowest[in];
+                    const std::size_t at = static_cast<std::size_t>(y0 + ry) * width + x;
+                    const std::uint64_t bits = census_[0][at];
+                    const std::uint64_t* across = census_[1].data() + at;
+                    std::uint16_t* sums = sums_.data() + in * n;
+                    const int shift = low - last;
+                    int least_here = 0xFFFF;
+                    for (int j = 0; j < n; ++j)
+                    {
+                        int value = __builtin_popcountll(bits ^ across[-std::min(x, low + j)]);
+                        if (started)
+                        {
+                            const int from = j + shift;
+                            const int own = from >= 0 && from < n ? previous[from] : kWall;
+                            const int below = from >= 1 && from <= n ? previous[from - 1] : kWall;
+                            const int above = from >= -1 && from < n - 1 ? previous[from + 1] : kWall;
+                            value += std::min(std::min(own, below + kSmallStep),
+                                              std::min(above + kSmallStep, least + kLargeStep)) - least;
+                        }
+                        out[j] = static_cast<std::uint16_t>(value);
+                        sums[j] = static_cast<std::uint16_t>(sums[j] + value);
+                        least_here = std::min(least_here, value);
+                    }
+                    std::swap(previous, out);
+                    least = least_here;
+                    last = low;
+                    started = true;
+                }
+            }
+        }
+
+        constexpr std::uint32_t kNone = 0xFFFFFFFFu;
+        std::vector<std::uint32_t> right_best(inside, kNone);
+        std::vector<int> kept(inside, -1), agreed(inside, -1);
+        for (int ry = 0; ry < rh; ++ry)
+            for (int rx = 0; rx < rw; ++rx)
+            {
+                const std::size_t in = static_cast<std::size_t>(ry) * rw + rx;
+                const int x = x0 + rx, low = lowest[in];
+                const std::uint16_t* sums = sums_.data() + in * n;
+                const int j = static_cast<int>(std::min_element(sums, sums + n) - sums);
+                const int k = low + j, least = sums[j];
+                const bool off_the_window = (j == 0 && low > 0) || (j == n - 1 && k < levels - 1);
+                if (x >= k + kSearchedAtLeast - 1 && !off_the_window)
+                {
+                    const int bar = least * 100 / (100 - static_cast<int>(kUniquenessPercent));
+                    int within = 0, near = 0;
+                    for (int i = 0; i < n; ++i)
+                        within += sums[i] <= bar;
+                    for (int i = std::max(j - 1, 0); i < std::min(j + 2, n); ++i)
+                        near += sums[i] <= bar;
+                    if (within <= near)
+                        kept[in] = k;
+                }
+                for (int i = 0; i < n; ++i)
+                {
+                    const int to = rx - (low + i);
+                    if (to < 0)
+                        continue;
+                    const std::uint32_t packed = (static_cast<std::uint32_t>(sums[i]) << 16) | static_cast<std::uint32_t>(low + i);
+                    std::uint32_t& best = right_best[in - static_cast<std::size_t>(low + i)];
+                    best = std::min(best, packed);
+                }
+            }
+        for (int ry = 0; ry < rh; ++ry)
+            for (int rx = 0; rx < rw; ++rx)
+            {
+                const std::size_t in = static_cast<std::size_t>(ry) * rw + rx;
+                const int k = kept[in];
+                float& disparity = left_disparity[static_cast<std::size_t>(y0 + ry) * width + x0 + rx];
+                if (k >= 0 && rx - k < 0)
+                    continue;
+                disparity = kNaN;
+                if (k < 0)
+                    continue;
+                const std::uint32_t packed = right_best[in - static_cast<std::size_t>(k)];
+                if (packed == kNone || std::abs(static_cast<int>(packed & 0xFFFFu) - k) > kAgreementPx)
+                    continue;
+                const int j = k - lowest[in];
+                const std::uint16_t* sums = sums_.data() + in * n;
+                float fraction = 0.0f;
+                if (j > 0 && j + 1 < n)
+                {
+                    const float before = sums[j - 1], after = sums[j + 1];
+                    const float curve = before + after - 2.0f * static_cast<float>(sums[j]);
+                    if (curve > 0.0f)
+                        fraction = (before - after) / (2.0f * curve);
+                }
+                agreed[in] = k;
+                disparity = static_cast<float>(k) + fraction;
+            }
+        for (int ry = 0; ry < rh; ++ry)
+            for (int rx = 0; rx < rw; ++rx)
+            {
+                const std::size_t in = static_cast<std::size_t>(ry) * rw + rx;
+                float& disparity = right_disparity[static_cast<std::size_t>(y0 + ry) * width + x0 + rx];
+                const std::uint32_t packed = right_best[in];
+                const int k = static_cast<int>(packed & 0xFFFFu);
+                if (packed != kNone && rx + k >= rw)
+                    continue;
+                disparity = kNaN;
+                if (packed == kNone)
+                    continue;
+                const int back = agreed[in + static_cast<std::size_t>(k)];
+                if (back >= 0 && std::abs(back - k) <= kAgreementPx)
+                    disparity = static_cast<float>(k);
+            }
+        return true;
+    }
+
     bool flow(const std::uint8_t* from, const std::uint8_t* to, int width, int height, float* u) override
     {
         if (width < 1 || height < 1)
@@ -436,26 +580,31 @@ private:
 // One eye's disparity with its gaps filled from the farther side, as a flow.
 void filled(int width, const std::vector<float>& disparity, float sign, std::vector<float>& out)
 {
-    const float inf = std::numeric_limits<float>::infinity();
-    out.assign(disparity.size(), 0.0f);
-    for (std::size_t at = 0; at + static_cast<std::size_t>(width) <= disparity.size(); at += width)
+    out.resize(disparity.size());
+    const std::size_t whole = disparity.size() - disparity.size() % static_cast<std::size_t>(width);
+    for (std::size_t at = whole; at < out.size(); ++at)
+        out[at] = 0.0f;
+    for (std::size_t at = 0; at < whole; at += width)
     {
         const float* row = disparity.data() + at;
         float* o = out.data() + at;
-        float last = inf;
-        for (int x = 0; x < width; ++x)
+        float last = std::numeric_limits<float>::infinity();
+        int x = 0;
+        while (x < width)
         {
             if (std::isfinite(row[x]))
+            {
                 last = row[x];
-            o[x] = last;
-        }
-        float next = inf;
-        for (int x = width - 1; x >= 0; --x)
-        {
-            if (std::isfinite(row[x]))
-                next = row[x];
-            const float least = std::min(o[x], next);
-            o[x] = std::isfinite(least) ? sign * least : 0.0f;
+                o[x++] = sign * last;
+                continue;
+            }
+            int end = x + 1;
+            while (end < width && !std::isfinite(row[end]))
+                ++end;
+            const float least = end < width ? std::min(last, row[end]) : last;
+            const float gap = std::isfinite(least) ? sign * least : 0.0f;
+            for (; x < end; ++x)
+                o[x] = gap;
         }
     }
 }
@@ -473,41 +622,139 @@ std::unique_ptr<StereoBackend> make_sycl_stereo_backend()
 
 namespace stereo {
 
+void halved(const std::uint8_t* picture, int width, int height, std::vector<std::uint8_t>& half)
+{
+    const int hw = width / 2, hh = height / 2;
+    half.resize(static_cast<std::size_t>(hw) * hh);
+    for (int y = 0; y < hh; ++y)
+    {
+        const std::uint8_t* upper = picture + static_cast<std::size_t>(2 * y) * width;
+        const std::uint8_t* lower = upper + width;
+        std::uint8_t* out = half.data() + static_cast<std::size_t>(y) * hw;
+        for (int x = 0; x < hw; ++x)
+            out[x] = static_cast<std::uint8_t>((upper[2 * x] + upper[2 * x + 1] + lower[2 * x] + lower[2 * x + 1] + 2) >> 2);
+    }
+}
+
+void doubled(const std::vector<float>& half, int half_width, int width, int height, std::vector<float>& full)
+{
+    const int hw = half_width, hh = static_cast<int>(half.size() / static_cast<std::size_t>(hw));
+    full.resize(static_cast<std::size_t>(width) * height);
+    for (int y = 0; y < height; ++y)
+    {
+        const float* from = half.data() + static_cast<std::size_t>(std::min(y / 2, hh - 1)) * hw;
+        float* out = full.data() + static_cast<std::size_t>(y) * width;
+        for (int x = 0; x < width; ++x)
+            out[x] = 2.0f * from[std::min(x / 2, hw - 1)];
+    }
+}
+
+void search_windows(const std::vector<float>& half_disparity, int half_width, int levels, const StereoWindow& window,
+                    std::vector<std::int16_t>& lowest)
+{
+    const int hw = half_width, hh = static_cast<int>(half_disparity.size() / static_cast<std::size_t>(hw));
+    std::vector<float> whole, least, most, least_across, most_across;
+    filled(hw, half_disparity, 1.0f, whole);
+    least_across.resize(whole.size());
+    most_across.resize(whole.size());
+    for (int y = 0; y < hh; ++y)
+    {
+        const float* row = whole.data() + static_cast<std::size_t>(y) * hw;
+        float* lo = least_across.data() + static_cast<std::size_t>(y) * hw;
+        float* hi = most_across.data() + static_cast<std::size_t>(y) * hw;
+        for (int x = 0; x < hw; ++x)
+        {
+            const float before = row[std::max(x - 1, 0)], after = row[std::min(x + 1, hw - 1)];
+            lo[x] = std::min(row[x], std::min(before, after));
+            hi[x] = std::max(row[x], std::max(before, after));
+        }
+    }
+    least.resize(whole.size());
+    most.resize(whole.size());
+    for (int y = 0; y < hh; ++y)
+    {
+        const std::size_t at = static_cast<std::size_t>(y) * hw;
+        const float* lo_above = least_across.data() + static_cast<std::size_t>(std::max(y - 1, 0)) * hw;
+        const float* lo_below = least_across.data() + static_cast<std::size_t>(std::min(y + 1, hh - 1)) * hw;
+        const float* hi_above = most_across.data() + static_cast<std::size_t>(std::max(y - 1, 0)) * hw;
+        const float* hi_below = most_across.data() + static_cast<std::size_t>(std::min(y + 1, hh - 1)) * hw;
+        for (int x = 0; x < hw; ++x)
+        {
+            least[at + x] = std::min(least_across[at + x], std::min(lo_above[x], lo_below[x]));
+            most[at + x] = std::max(most_across[at + x], std::max(hi_above[x], hi_below[x]));
+        }
+    }
+    constexpr float kRoomKept = 8.0f;
+    const int top = std::max(0, levels - kWindowLevels);
+    std::vector<std::int16_t> half_lowest(whole.size());
+    for (std::size_t at = 0; at < whole.size(); ++at)
+    {
+        const float lo = 2.0f * least[at], hi = 2.0f * most[at];
+        const float centre = hi - lo <= kWindowLevels - kRoomKept ? 0.5f * (lo + hi) : 2.0f * whole[at];
+        const int low = static_cast<int>(centre + 0.5f) - kWindowLevels / 2;
+        half_lowest[at] = static_cast<std::int16_t>(std::min(std::max(low, 0), top));
+    }
+    lowest.resize(static_cast<std::size_t>(window.width) * window.height);
+    for (int ry = 0; ry < window.height; ++ry)
+    {
+        const std::int16_t* from = half_lowest.data() + static_cast<std::size_t>(std::min((window.y + ry) / 2, hh - 1)) * hw;
+        std::int16_t* out = lowest.data() + static_cast<std::size_t>(ry) * window.width;
+        for (int rx = 0; rx < window.width; ++rx)
+            out[rx] = from[std::min((window.x + rx) / 2, hw - 1)];
+    }
+}
+
 void drop_specks(int width, std::vector<float>& disparity)
 {
     const std::size_t pixels = disparity.size(), w = static_cast<std::size_t>(width);
-    std::vector<std::uint8_t> seen(pixels, 0);
-    std::vector<std::size_t> stack, patch;
-    for (std::size_t start = 0; start < pixels; ++start)
-    {
-        if (std::isnan(disparity[start]) || seen[start])
-            continue;
-        patch.clear();
-        stack.assign(1, start);
-        seen[start] = 1;
-        while (!stack.empty())
+    const float* d = disparity.data();
+    std::vector<std::int32_t> patch_of(pixels), parent, count;
+    const auto root = [&parent](std::int32_t p) {
+        while (parent[p] != p)
         {
-            const std::size_t i = stack.back();
-            stack.pop_back();
-            patch.push_back(i);
-            const std::size_t x = i % w;
-            const std::size_t none = pixels;
-            const std::size_t neighbours[4] = {x > 0 ? i - 1 : none, x + 1 < w ? i + 1 : none, i >= w ? i - w : none,
-                                               i + w < pixels ? i + w : none};
-            for (std::size_t n: neighbours)
+            parent[p] = parent[parent[p]];
+            p = parent[p];
+        }
+        return p;
+    };
+    for (std::size_t at = 0, x = 0; at < pixels; ++at, x = x + 1 == w ? 0 : x + 1)
+    {
+        if (std::isnan(d[at]))
+        {
+            patch_of[at] = -1;
+            continue;
+        }
+        std::int32_t patch = x > 0 && std::fabs(d[at - 1] - d[at]) <= kSpeckStepPx ? patch_of[at - 1] : -1;
+        if (at >= w && std::fabs(d[at - w] - d[at]) <= kSpeckStepPx)
+        {
+            const std::int32_t above = patch_of[at - w];
+            if (patch < 0)
+                patch = above;
+            else if (patch != above)
             {
-                // A NaN neighbour fails the comparison, so it never joins.
-                if (n != none && !seen[n] && std::fabs(disparity[n] - disparity[i]) <= kSpeckStepPx)
-                {
-                    seen[n] = 1;
-                    stack.push_back(n);
-                }
+                const std::int32_t a = root(patch), b = root(above);
+                parent[a > b ? a : b] = a > b ? b : a;
             }
         }
-        if (patch.size() < kSpeckPixels)
-            for (std::size_t i: patch)
-                disparity[i] = kNaN;
+        if (patch < 0)
+        {
+            patch = static_cast<std::int32_t>(parent.size());
+            parent.push_back(patch);
+            count.push_back(0);
+        }
+        patch_of[at] = patch;
+        ++count[patch];
     }
+    const std::size_t patches = parent.size();
+    for (std::size_t p = patches; p-- > 0;)
+        if (parent[p] != static_cast<std::int32_t>(p))
+            count[root(static_cast<std::int32_t>(p))] += count[p];
+    std::vector<std::uint8_t> speck(patches);
+    for (std::size_t p = 0; p < patches; ++p)
+        speck[p] = static_cast<std::size_t>(count[root(static_cast<std::int32_t>(p))]) < kSpeckPixels;
+    for (std::size_t at = 0; at < pixels; ++at)
+        if (patch_of[at] >= 0 && speck[patch_of[at]])
+            disparity[at] = kNaN;
 }
 
 void flow_starts(int width, const std::vector<float>& left_disparity, const std::vector<float>& right_disparity,
@@ -520,16 +767,20 @@ void flow_starts(int width, const std::vector<float>& left_disparity, const std:
 void flows_agreed(int width, const std::vector<float>& to_right, const std::vector<float>& to_left,
                   std::vector<float>& disparity)
 {
-    disparity.assign(to_right.size(), kNaN);
-    for (std::size_t at = 0; at + static_cast<std::size_t>(width) <= to_right.size(); at += width)
+    disparity.resize(to_right.size());
+    const std::size_t whole = to_right.size() - to_right.size() % static_cast<std::size_t>(width);
+    for (std::size_t at = whole; at < disparity.size(); ++at)
+        disparity[at] = kNaN;
+    for (std::size_t at = 0; at < whole; at += width)
     {
+        const float* back = to_left.data() + at;
         for (int x = 0; x < width; ++x)
         {
             const float d = -to_right[at + x];
-            const float back = std::round(static_cast<float>(x) - d);
-            // d > 0 keeps `back` at or left of x, so it is inside the row.
-            if (d > 0.0f && back >= 0.0f && std::fabs(to_left[at + static_cast<std::size_t>(back)] - d) <= kFlowAgreementPx)
-                disparity[at + x] = d;
+            const float from = static_cast<float>(x) - d;
+            const bool holds = d > 0.0f && from > -0.5f &&
+                               std::fabs(back[static_cast<int>(static_cast<double>(from) + 0.5)] - d) <= kFlowAgreementPx;
+            disparity[at + x] = holds ? d : kNaN;
         }
     }
 }
@@ -539,16 +790,119 @@ void flows_agreed(int width, const std::vector<float>& to_right, const std::vect
 StereoMatcher::StereoMatcher(int width, int height, float fb, float min_depth_m, float max_depth_m,
                              const StereoConfig& cfg, std::unique_ptr<StereoBackend> device)
     : width_(width), height_(height), fb_(fb), min_depth_m_(min_depth_m), max_depth_m_(max_depth_m), cfg_(cfg),
-      device_(std::move(device)), cpu_(make_cpu_stereo_backend())
+      device_(std::move(device)), cpu_(make_cpu_stereo_backend()), look_x_(0.5f * static_cast<float>(width)),
+      look_y_(0.5f * static_cast<float>(height))
 {
     // Disparities 0 .. most, where `most` is what the nearest depth gives.
     const float nearest = min_depth_m > 0.0f ? fb / min_depth_m : static_cast<float>(width);
     int most = static_cast<int>(std::ceil(std::min(nearest, static_cast<float>(stereo::kMostLevels))));
     most = std::max(1, std::min(most, width - 1));
     levels_ = std::min(most + 1, stereo::kMostLevels);
+    window_.width = width;
+    window_.height = height;
 }
 
 StereoMatcher::~StereoMatcher() = default;
+
+void StereoMatcher::look_at(float x, float y)
+{
+    look_x_ = x;
+    look_y_ = y;
+}
+
+bool StereoMatcher::match(const std::uint8_t* left, const std::uint8_t* right)
+{
+    window_ = StereoWindow{0, 0, width_, height_};
+    sizes_.clear();
+    if (device_ && device_->sgm(left, right, width_, height_, levels_, cfg_.census_slack, cfg_.eight_paths,
+                                eyes_[0].data(), eyes_[1].data()))
+    {
+        last_backend_ = device_->name();
+        return true;
+    }
+    return cpu_->sgm(left, right, width_, height_, levels_, cfg_.census_slack, cfg_.eight_paths, eyes_[0].data(),
+                     eyes_[1].data());
+}
+
+bool StereoMatcher::match_coarse_to_fine(const std::uint8_t* left, const std::uint8_t* right)
+{
+    int halvings = 0;
+    for (int width = width_, height = height_, levels = levels_;
+         halvings < cfg_.pyramid && levels > stereo::kWindowLevels && width / 2 >= 2 * stereo::kWindowLevels &&
+         height / 2 >= stereo::kWindowLevels;
+         ++halvings, width /= 2, height /= 2, levels = levels / 2 + 1)
+    {
+    }
+    if (halvings == 0)
+        return match(left, right);
+    sizes_.resize(static_cast<std::size_t>(halvings));
+    const std::uint8_t* pictures[2] = {left, right};
+    for (int i = 0; i < halvings; ++i)
+    {
+        Size& size = sizes_[static_cast<std::size_t>(i)];
+        const int from_width = i == 0 ? width_ : sizes_[static_cast<std::size_t>(i) - 1].width;
+        const int from_height = i == 0 ? height_ : sizes_[static_cast<std::size_t>(i) - 1].height;
+        const int from_levels = i == 0 ? levels_ : sizes_[static_cast<std::size_t>(i) - 1].levels;
+        size.width = from_width / 2;
+        size.height = from_height / 2;
+        size.levels = from_levels / 2 + 1;
+        for (int eye = 0; eye < 2; ++eye)
+        {
+            const std::uint8_t* from = i == 0 ? pictures[eye] : sizes_[static_cast<std::size_t>(i) - 1].picture[eye].data();
+            stereo::halved(from, from_width, from_height, size.picture[eye]);
+            size.eyes[eye].resize(static_cast<std::size_t>(size.width) * size.height);
+        }
+    }
+
+    Size& smallest = sizes_.back();
+    bool on_device = device_ && device_->sgm(smallest.picture[0].data(), smallest.picture[1].data(), smallest.width,
+                                             smallest.height, smallest.levels, cfg_.census_slack, cfg_.eight_paths,
+                                             smallest.eyes[0].data(), smallest.eyes[1].data());
+    if (!on_device && !cpu_->sgm(smallest.picture[0].data(), smallest.picture[1].data(), smallest.width,
+                                 smallest.height, smallest.levels, cfg_.census_slack, cfg_.eight_paths,
+                                 smallest.eyes[0].data(), smallest.eyes[1].data()))
+        return false;
+
+    const float part = std::min(std::max(cfg_.fovea, 0.1f), 1.0f);
+    StereoWindow below{0, 0, smallest.width, smallest.height};
+    for (int i = halvings - 1; i >= 0; --i)
+    {
+        const Size& coarser = sizes_[static_cast<std::size_t>(i)];
+        const int width = i == 0 ? width_ : sizes_[static_cast<std::size_t>(i) - 1].width;
+        const int height = i == 0 ? height_ : sizes_[static_cast<std::size_t>(i) - 1].height;
+        const int levels = i == 0 ? levels_ : sizes_[static_cast<std::size_t>(i) - 1].levels;
+        std::vector<float>* eyes = i == 0 ? eyes_ : sizes_[static_cast<std::size_t>(i) - 1].eyes;
+        const std::uint8_t* lefts = i == 0 ? left : sizes_[static_cast<std::size_t>(i) - 1].picture[0].data();
+        const std::uint8_t* rights = i == 0 ? right : sizes_[static_cast<std::size_t>(i) - 1].picture[1].data();
+        for (int eye = 0; eye < 2; ++eye)
+            stereo::doubled(coarser.eyes[eye], coarser.width, width, height, eyes[eye]);
+
+        const int room_x = 2 * below.x, room_y = 2 * below.y;
+        const int room_width = std::min(2 * below.width, width - room_x), room_height = std::min(2 * below.height, height - room_y);
+        const float scale = 1.0f / static_cast<float>(1 << i);
+        StereoWindow window;
+        window.width = std::min(room_width, std::max(stereo::kWindowLevels, static_cast<int>(std::lround(part * room_width))));
+        window.height = std::min(room_height, std::max(stereo::kWindowLevels, static_cast<int>(std::lround(part * room_height))));
+        const float left_edge = std::isfinite(look_x_) ? look_x_ * scale - 0.5f * static_cast<float>(window.width) : 0.0f;
+        const float top_edge = std::isfinite(look_y_) ? look_y_ * scale - 0.5f * static_cast<float>(window.height) : 0.0f;
+        window.x = static_cast<int>(std::min(std::max(left_edge, static_cast<float>(room_x)),
+                                             static_cast<float>(room_x + room_width - window.width)));
+        window.y = static_cast<int>(std::min(std::max(top_edge, static_cast<float>(room_y)),
+                                             static_cast<float>(room_y + room_height - window.height)));
+        stereo::search_windows(coarser.eyes[0], coarser.width, levels, window, lowest_);
+        on_device = on_device && device_->sgm_windowed(lefts, rights, width, height, levels, cfg_.census_slack,
+                                                       cfg_.eight_paths, window, lowest_.data(), eyes[0].data(),
+                                                       eyes[1].data());
+        if (!on_device && !cpu_->sgm_windowed(lefts, rights, width, height, levels, cfg_.census_slack, cfg_.eight_paths,
+                                              window, lowest_.data(), eyes[0].data(), eyes[1].data()))
+            return false;
+        below = window;
+    }
+    window_ = below;
+    if (on_device)
+        last_backend_ = device_->name();
+    return true;
+}
 
 const std::vector<float>& StereoMatcher::disparity(const std::uint8_t* left, const std::uint8_t* right)
 {
@@ -560,14 +914,9 @@ const std::vector<float>& StereoMatcher::disparity(const std::uint8_t* left, con
         return disparity_;
 
     last_backend_ = "cpu";
-    bool matched = device_ && device_->sgm(left, right, width_, height_, levels_, cfg_.census_slack,
-                                           cfg_.eight_paths, eyes_[0].data(), eyes_[1].data());
-    if (matched)
-        last_backend_ = device_->name();
-    else
-        matched = cpu_->sgm(left, right, width_, height_, levels_, cfg_.census_slack, cfg_.eight_paths,
-                            eyes_[0].data(), eyes_[1].data());
-    if (!matched)
+    if (!cfg_.coarse_to_fine)
+        sizes_.clear();
+    if (!(cfg_.coarse_to_fine ? match_coarse_to_fine(left, right) : match(left, right)))
         return disparity_;
     stereo::drop_specks(width_, eyes_[0]);
     if (!cfg_.refine)

@@ -155,6 +155,11 @@ public:
     // from its own exposure time to the keyframe's.
     void PushFramePose(double timestamp, const Sophus::SE3f& Tcw);
 
+    // Where the stereo matchers' foveas look from now on: the tangents of
+    // the angles right of and below the first sensor's axis, taken as each
+    // other sensor's own.
+    void LookAt(float right, float down);
+
     // Copy out the dense cloud of the current map as x,y,z triples in the
     // ORB-SLAM3 world frame. Returns the number of points.
     // keepOneIn > 1 returns about one voxel in that many (always the same
@@ -275,6 +280,7 @@ private:
     // One matcher per stereo-source sensor, made on its first pair.
     // Thread-private.
     std::vector<std::unique_ptr<dense_mapping::StereoMatcher>> mvMatchers;
+    std::atomic<float> mLookRight{0.0f}, mLookDown{0.0f};
     Stats mStats;
 
     std::atomic<bool> mbFinishRequested{false};
