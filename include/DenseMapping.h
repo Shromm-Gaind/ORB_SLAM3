@@ -115,6 +115,9 @@ public:
         // placed using tracked motion / without it (motion unavailable).
         std::uint64_t motion_compensated = 0;
         std::uint64_t motion_uncompensated = 0;
+        // Scans put in raised or lowered to lie on the map's ground, and the most of it (m).
+        std::uint64_t settled = 0;
+        float most_settled_m = 0.0f;
     };
 
     // Read the DenseMapping.* keys and the camera intrinsics from an

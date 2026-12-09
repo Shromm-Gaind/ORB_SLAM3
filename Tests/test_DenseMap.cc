@@ -410,6 +410,92 @@ TEST(DenseMap, ReintegratedMapEqualsFreshMapAtTheNewPose)
             EXPECT_NEAR(a[i][k], b[i][k], 1e-5f);
 }
 
+// A level camera `height` over flat ground at z = 0, looking along x with z up, and what it sees of the ground.
+Pose levelPose(float x, float y, float z)
+{
+    Pose T = Pose::Identity();
+    T.linear() << 0.0f, 0.0f, 1.0f, -1.0f, 0.0f, 0.0f, 0.0f, -1.0f, 0.0f;
+    T.translation() = Eigen::Vector3f(x, y, z);
+    return T;
+}
+
+std::vector<float> groundDepth(float height)
+{
+    std::vector<float> d(static_cast<std::size_t>(kW) * kH, 0.0f);
+    for (int v = 0; v < kH; ++v)
+    {
+        const float yn = (static_cast<float>(v) - kK.cy) / kK.fy;
+        if (yn > 0.07f)
+            for (int u = 0; u < kW; ++u)
+                d[static_cast<std::size_t>(v) * kW + u] = height / yn;
+    }
+    return d;
+}
+
+std::pair<float, float> heights(const DenseMap& m)
+{
+    std::vector<float> xyz;
+    m.extract_points(xyz);
+    float low = 1e9f, high = -1e9f;
+    for (std::size_t i = 2; i < xyz.size(); i += 3)
+    {
+        low = std::min(low, xyz[i]);
+        high = std::max(high, xyz[i]);
+    }
+    return {low, high};
+}
+
+TEST(DenseMap, AKeyframePlacedLowLaysASecondGroundUnderTheFirst)
+{
+    DenseConfig cfg;
+    DenseMap m(cfg);
+    ASSERT_TRUE(m.insert_keyframe(1, levelPose(0.0f, 0.0f, 0.5f), frameOf(groundDepth(0.5f), cfg)));
+    ASSERT_TRUE(m.insert_keyframe(2, levelPose(0.5f, 0.0f, 0.28f), frameOf(groundDepth(0.5f), cfg)));
+    EXPECT_LT(heights(m).first, -0.2f);
+    EXPECT_EQ(m.num_settled(), 0u);
+}
+
+TEST(DenseMap, SettledItLiesOnTheGroundTheMapHolds)
+{
+    DenseConfig cfg;
+    cfg.settle = true;
+    DenseMap m(cfg);
+    ASSERT_TRUE(m.insert_keyframe(1, levelPose(0.0f, 0.0f, 0.5f), frameOf(groundDepth(0.5f), cfg)));
+    ASSERT_TRUE(m.insert_keyframe(2, levelPose(0.5f, 0.0f, 0.28f), frameOf(groundDepth(0.5f), cfg)));
+    const auto span = heights(m);
+    EXPECT_GT(span.first, -0.03f);
+    EXPECT_LT(span.second, 0.03f);
+    EXPECT_EQ(m.num_settled(), 1u);
+    EXPECT_NEAR(m.most_settled_m(), 0.22f, 0.02f);
+}
+
+TEST(DenseMap, AScanThatAgreesIsLeftWhereItIs)
+{
+    DenseConfig cfg;
+    cfg.settle = true;
+    DenseMap m(cfg);
+    ASSERT_TRUE(m.insert_keyframe(1, levelPose(0.0f, 0.0f, 0.5f), frameOf(groundDepth(0.5f), cfg)));
+    ASSERT_TRUE(m.insert_keyframe(2, levelPose(0.5f, 0.0f, 0.52f), frameOf(groundDepth(0.5f), cfg)));
+    EXPECT_EQ(m.num_settled(), 0u);
+}
+
+TEST(DenseMap, ASettledKeyframeComesOutAsItWentIn)
+{
+    DenseConfig cfg;
+    cfg.settle = true;
+    DenseMap both(cfg), one(cfg);
+    ASSERT_TRUE(both.insert_keyframe(1, levelPose(0.0f, 0.0f, 0.5f), frameOf(groundDepth(0.5f), cfg)));
+    ASSERT_TRUE(both.insert_keyframe(2, levelPose(0.5f, 0.0f, 0.28f), frameOf(groundDepth(0.5f), cfg)));
+    ASSERT_TRUE(both.remove_keyframe(2));
+    ASSERT_TRUE(one.insert_keyframe(1, levelPose(0.0f, 0.0f, 0.5f), frameOf(groundDepth(0.5f), cfg)));
+    const auto a = sortedPoints(both);
+    const auto b = sortedPoints(one);
+    ASSERT_EQ(a.size(), b.size());
+    for (std::size_t i = 0; i < a.size(); ++i)
+        for (int k = 0; k < 3; ++k)
+            EXPECT_NEAR(a[i][k], b[i][k], 1e-4f);
+}
+
 TEST(DenseMap, LoopClosureStyleCorrectionOfManyKeyframes)
 {
     // Ten keyframes integrated along a drifting trajectory, then all

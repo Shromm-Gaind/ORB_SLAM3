@@ -183,6 +183,9 @@ DenseMapping.occSurfaceMargin: 1.0    # voxels: a free ray stops this clear of t
 DenseMapping.occDisparityMargin: 0.5  # px of disparity: ... and this far short in depth, z^2/fb each (0 = off)
 DenseMapping.occTooNearHits: 3        # a depth pixel is dropped when its ray meets a voxel this many scans have hit nearer than minDepth and a voxel: the matcher gives no depth that near, only a wrong longer one (0 = off)
 DenseMapping.occSavePath: "occupied_voxels.ply"   # written at shutdown; "" = do not save
+DenseMapping.settle: 1                 # a scan goes in raised or lowered to lie on the ground the map holds: a pose a hand low otherwise lays a second ground under the first, and the first is then an obstacle (needs z up: done once the IMU's map has had its second inertial adjustment)
+DenseMapping.settleReach: 0.5         # m; how far up or down the map's ground is looked for
+DenseMapping.settleLeast: 0.05        # m; less than this apart is left
 
 # Second depth camera fused into the same map. Sensor 1 is the camera SLAM tracks
 # (this file's Camera1); its depth arrives on camera/depth. Sensor 2 arrives on

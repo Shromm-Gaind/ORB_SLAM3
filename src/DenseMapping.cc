@@ -193,6 +193,10 @@ bool DenseMapping::LoadConfig(const std::string& strSettingsFile, dense_mapping:
         readOptional(fs, "DenseMapping.occTooNearHits", cfg.occ_too_near_hits);
         readOptional(fs, "DenseMapping.occDisparityMargin", cfg.occ_disparity_margin_px);
         cfg.occ_ray_stride = std::max(1, cfg.occ_ray_stride);
+        readOptional(fs, "DenseMapping.settle", cfg.settle);
+        readOptional(fs, "DenseMapping.settleReach", cfg.settle_reach_m);
+        readOptional(fs, "DenseMapping.settleLeast", cfg.settle_least_m);
+        readOptional(fs, "DenseMapping.settleLeastPoints", cfg.settle_least_points);
         cv::FileNode node = fs["DenseMapping.occSavePath"];
         if (!node.empty() && node.isString())
             cfg.occ_save_path = node.string();
@@ -640,6 +644,7 @@ void DenseMapping::Step()
     std::unordered_map<std::uint64_t, Seen> seen;
 
     Map* pCurrent = mpAtlas->GetCurrentMap();
+    mMap.set_settling(pCurrent && pCurrent->isImuInitialized() && pCurrent->GetIniertialBA2());
     for (Map* pMap: mpAtlas->GetAllMaps())
     {
         if (!pMap)
@@ -863,6 +868,8 @@ DenseMapping::Stats DenseMapping::GetStats()
         s.keyframes = mMap.num_keyframes();
         s.active_keyframes = mMap.num_active_keyframes();
         s.voxels = mMap.num_voxels();
+        s.settled = mMap.num_settled();
+        s.most_settled_m = mMap.most_settled_m();
         s.occupancy_blocks = mMap.occupancy() ? mMap.occupancy()->num_blocks() : 0;
     }
     std::lock_guard<std::mutex> lock(mMutexDepth);
@@ -885,6 +892,8 @@ std::string DenseMapping::StatusLine()
        << s.reintegrated << ", removed " << s.removed << ", no_depth " << s.no_depth << ", voxels " << s.voxels;
     if (mCfg.occupancy)
         os << ", occupancy blocks " << s.occupancy_blocks;
+    if (mCfg.settle)
+        os << ", settled " << s.settled << " (most " << s.most_settled_m << " m)";
     if (n > 1)
     {
         for (std::size_t i = 0; i < n; ++i)

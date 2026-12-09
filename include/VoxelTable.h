@@ -80,6 +80,17 @@ public:
         return nullptr;
     }
 
+    const Voxel* find(std::uint64_t key) const
+    {
+        if (keys_.empty())
+            return nullptr;
+        const std::size_t mask = keys_.size() - 1;
+        for (std::size_t i = slot(key); keys_[i] != kEmpty; i = (i + 1) & mask)
+            if (keys_[i] == key)
+                return &vals_[i];
+        return nullptr;
+    }
+
     // Remove `key` if present. Later entries of the same probe run are
     // shifted back, so no tombstones are left behind.
     void erase(std::uint64_t key)

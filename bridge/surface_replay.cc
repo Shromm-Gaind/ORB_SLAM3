@@ -3,6 +3,11 @@
 //
 //   surface_replay scans.bin counts.bin out.bin [name=value ...]
 //
+// With settle=1 each scan is settled on the map as it goes in (DenseConfig::settle), from
+// settle-from seconds on. With sag=<m> the scans first added between sag-from and sag-to seconds
+// are put in that much too low, as a pose a hand low would put them, and with tilt=<deg> nose down
+// by that about the sensor: what the map makes of that, settled and not.
+//
 // out.bin holds, a window: the stamp (u64), the epoch and the columns a side (u32 each), the
 // origin, the cell, the window's height, the roughness (m^2) and the share (f32 each), then per
 // column [ix * columns + iy] the surface's mean, its variance, what stands above it and that
@@ -74,6 +79,8 @@ int main(int argc, char** argv)
     float overhead = 1.0f;
     double from_s = 0.0, to_s = 1.0e18;
     bool too_near = true;
+    float sag = 0.0f, tilt = 0.0f;
+    double sag_from_s = 0.0, sag_to_s = 0.0, settle_from_s = 0.0;
     for (int i = 4; i < argc; ++i)
     {
         const std::string a = argv[i];
@@ -89,6 +96,12 @@ int main(int argc, char** argv)
         else if (name == "too-near") too_near = value != 0.0f;
         else if (name == "from") from_s = value;
         else if (name == "to") to_s = value;
+        else if (name == "settle") cfg.settle = value != 0.0f;
+        else if (name == "settle-from") settle_from_s = value;
+        else if (name == "sag") sag = value;
+        else if (name == "tilt") tilt = value;
+        else if (name == "sag-from") sag_from_s = value;
+        else if (name == "sag-to") sag_to_s = value;
         else
         {
             std::cerr << "unknown setting " << name << "\n";
@@ -104,6 +117,15 @@ int main(int argc, char** argv)
     std::vector<float> cloud, precision;
     std::size_t scans = 0, written = 0, dropped = 0;
     std::unordered_map<std::uint64_t, std::vector<std::uint16_t>> kept;
+    const bool keyed = cfg.settle || sag != 0.0f || tilt != 0.0f;
+    struct Held {
+        std::uint64_t id;
+        bool sagged;
+    };
+    std::unordered_map<std::uint64_t, Held> held;
+    std::uint64_t next = 0;
+    std::size_t sagged = 0;
+    double now_s = 0.0;
     double fit_ms = 0.0;
     std::uint8_t kind;
     while (in.read(reinterpret_cast<char*>(&kind), 1))
@@ -115,6 +137,8 @@ int main(int argc, char** argv)
                 break;
             const auto found = windows.find(stamp);
             const double t = 1.0e-9 * static_cast<double>(stamp);
+            now_s = t;
+            map.set_settling(t >= settle_from_s);
             if (found == windows.end() || t < from_s || t > to_s)
                 continue;
             const Window& w = found->second;
@@ -164,6 +188,34 @@ int main(int argc, char** argv)
         for (int r = 0; r < 3; ++r)
             for (int c = 0; c < 4; ++c)
                 pose(r, c) = optics[5 + r * 4 + c];
+        if (keyed)
+        {
+            std::uint64_t scan = 1469598103934665603ull;
+            for (const std::uint16_t mm: f.depth_mm)
+                scan = (scan ^ mm) * 1099511628211ull;
+            scan = (scan ^ static_cast<std::uint64_t>(f.sensor)) * 1099511628211ull;
+            const auto found = held.find(scan);
+            if (shape[0] > 0)
+            {
+                Held one{next++, found != held.end() ? found->second.sagged : now_s >= sag_from_s && now_s < sag_to_s};
+                if (found != held.end())
+                    map.remove_keyframe(found->second.id);
+                else
+                    sagged += one.sagged;
+                if (one.sagged)
+                {
+                    pose.translation().z() -= sag;
+                    const Eigen::Vector3f across = pose.linear().col(0);
+                    pose.linear() = Eigen::AngleAxisf(tilt * 3.14159265f / 180.0f, across).toRotationMatrix() * pose.linear();
+                }
+                map.insert_keyframe(one.id, pose, f);
+                held[scan] = one;
+            }
+            else if (found != held.end())
+                map.remove_keyframe(found->second.id);
+            ++scans;
+            continue;
+        }
         if (too_near)
         {
             std::uint64_t key = 1469598103934665603ull;
@@ -189,6 +241,8 @@ int main(int argc, char** argv)
         map.replay_scan(f, pose, shape[0]);
         ++scans;
     }
+    if (keyed)
+        std::cerr << sagged << " scans put in " << sag << " m low and " << tilt << " deg nose down, " << map.num_settled() << " settled (most " << map.most_settled_m() << " m)\n";
     std::cerr << scans << " scans, " << written << " windows, " << dropped << " pixels too near to measure dropped, " << (written ? fit_ms / static_cast<double>(written) : 0.0) << " ms a surface\n";
     return 0;
 }

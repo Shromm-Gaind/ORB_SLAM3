@@ -147,10 +147,94 @@ DenseMap::DenseMap(const DenseConfig& cfg)
 
 DenseMap::~DenseMap() = default;
 
-void DenseMap::apply(const Entry& e, int sign)
+void DenseMap::apply(Entry& e, int sign)
 {
-    for (const DepthFrame& f: e.scans)
-        apply_scan(f, e.Twc * f.T_cam_sensor, sign);
+    for (std::size_t scan = 0; scan < e.scans.size(); ++scan)
+        apply_lifted(e, scan, sign);
+}
+
+void DenseMap::apply_lifted(Entry& e, std::size_t scan, int sign)
+{
+    constexpr int kRounds = 1;
+    const DepthFrame& f = e.scans[scan];
+    const Pose Tws = e.Twc * f.T_cam_sensor;
+    e.lifts.resize(e.scans.size(), Pose::Identity());
+    if (sign > 0)
+    {
+        e.lifts[scan] = Pose::Identity();
+        float most = 0.0f;
+        for (int round = 0; round < kRounds && cfg_.settle && settling_; ++round)
+        {
+            float moved = 0.0f;
+            const Pose more = settled(f, e.lifts[scan] * Tws, &moved);
+            if (moved == 0.0f)
+                break;
+            e.lifts[scan] = more * e.lifts[scan];
+            most = std::max(most, moved);
+        }
+        if (most > 0.0f)
+        {
+            ++num_settled_;
+            most_settled_m_ = std::max(most_settled_m_, most);
+        }
+    }
+    apply_scan(f, e.lifts[scan] * Tws, sign);
+}
+
+Pose DenseMap::settled(const DepthFrame& f, const Pose& Tws, float* moved) const
+{
+    constexpr int kEvery = 2;
+    constexpr float kBelowM = 0.15f;
+    if (moved)
+        *moved = 0.0f;
+    if (f.empty() || f.K.fx == 0.0f || f.K.fy == 0.0f || voxels_.empty())
+        return Pose::Identity();
+    const Eigen::Matrix3f R = Tws.linear();
+    const Eigen::Vector3f t = Tws.translation();
+    const float voxel = cfg_.voxel_size_m;
+    const int reach = std::max(1, static_cast<int>(std::ceil(cfg_.settle_reach_m * inv_voxel_)));
+    std::vector<float> apart;
+    for (int r = 0; r < f.height; r += kEvery)
+    {
+        const float yn = (static_cast<float>(f.offset + r * f.stride) - f.K.cy) / f.K.fy;
+        const std::uint16_t* row = &f.depth_mm[static_cast<std::size_t>(r) * f.width];
+        for (int c = 0; c < f.width; c += kEvery)
+        {
+            if (row[c] == 0)
+                continue;
+            const float xn = (static_cast<float>(f.offset + c * f.stride) - f.K.cx) / f.K.fx;
+            const Eigen::Vector3f pw = R * Eigen::Vector3f(xn, yn, 1.0f) * (static_cast<float>(row[c]) * 0.001f) + t;
+            if (!(pw.z() < t.z() - kBelowM))
+                continue;
+            const float gx = std::floor(pw.x() * inv_voxel_), gy = std::floor(pw.y() * inv_voxel_), gz = std::floor(pw.z() * inv_voxel_);
+            if (!(std::fabs(gx) < 1.0e6f && std::fabs(gy) < 1.0e6f && std::fabs(gz) < 1.0e6f))
+                continue;
+            for (int step = 0; step <= 2 * reach; ++step)
+            {
+                const int up = (step + 1) / 2 * (step % 2 ? 1 : -1);
+                std::uint64_t key;
+                if (!pack_key(static_cast<int>(gx), static_cast<int>(gy), static_cast<int>(gz) + up, key))
+                    continue;
+                const Voxel* found = voxels_.find(key);
+                if (!found || found->sw <= 0.0)
+                    continue;
+                apart.push_back((gz + static_cast<float>(up) + 0.5f) * voxel + static_cast<float>(found->sz / found->sw) - pw.z());
+                break;
+            }
+        }
+    }
+    if (static_cast<int>(apart.size()) < cfg_.settle_least_points)
+        return Pose::Identity();
+
+    const std::size_t middle = apart.size() / 2;
+    std::nth_element(apart.begin(), apart.begin() + static_cast<std::ptrdiff_t>(middle), apart.end());
+    if (std::fabs(apart[middle]) < cfg_.settle_least_m)
+        return Pose::Identity();
+    if (moved)
+        *moved = std::fabs(apart[middle]);
+    Pose lift = Pose::Identity();
+    lift.translation().z() = apart[middle];
+    return lift;
 }
 
 void DenseMap::apply_scan(const DepthFrame& f, const Pose& Tws, int sign)
@@ -335,8 +419,9 @@ bool DenseMap::add_scan(std::uint64_t id, DepthFrame frame)
     drop_too_near(frame, e.Twc * frame.T_cam_sensor);
     e.scans.push_back(std::move(frame));
     ++num_scans_;
+    e.lifts.resize(e.scans.size(), Pose::Identity());
     if (e.active)
-        apply_scan(e.scans.back(), e.Twc * e.scans.back().T_cam_sensor, +1);
+        apply_lifted(e, e.scans.size() - 1, +1);
     return true;
 }
 

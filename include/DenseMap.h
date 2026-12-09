@@ -104,6 +104,26 @@ struct DenseConfig {
     float occ_disparity_margin_px = 0.5f;
     std::string occ_save_path;   // PLY of occupied voxels written at shutdown; empty = do not save
 
+    // ---- Settling a scan on the map ----
+    // A keyframe whose pose is a hand too low lays its ground under the
+    // ground the map holds, and what stands 0.4 m over a ground is an
+    // obstacle to whoever plans on it. Before a scan goes in, each of its
+    // points below its sensor is paired with the map's nearest point in its
+    // own column, no farther than settle_reach_m up or down; with
+    // settle_least_points pairs and more, the scan is put in raised by their
+    // median, when that is settle_least_m or more. The world's z has to be
+    // up: for maps levelled by an IMU, and DenseMapping holds it off until
+    // the map has had its second inertial adjustment. Off by default.
+    // A pose off level by 2 degrees and more does the same and this does not
+    // mend it: the scan's near ground agrees with the map's, and where its
+    // far ground is wrong the map holds nothing yet. A plane fitted to the
+    // pairs in place of their median was tried; it turned the scans that came
+    // after, and were right, onto the ones that were wrong.
+    bool settle = false;
+    float settle_reach_m = 0.5f;
+    float settle_least_m = 0.05f;
+    int settle_least_points = 300;
+
     // ---- Thread layer (used by DenseMapping, ignored by DenseMap) ----
     // Weight each point by the inverse variance of stereo depth at its
     // range (needs the sensor's baseline; without one all weights are 1).
@@ -286,18 +306,34 @@ public:
     // of it. Returns how many. Done to a scan before it first goes in.
     std::size_t drop_too_near(DepthFrame& frame, const Pose& Tws) const;
 
+    // What takes a scan seen from the sensor at Tws onto the ground the map
+    // holds (DenseConfig::settle), applied before Tws: a step up or down. The
+    // identity where too little of it is over ground the map has, or it lies
+    // there already. `moved` is how far, in metres.
+    Pose settled(const DepthFrame& frame, const Pose& Tws, float* moved = nullptr) const;
+
+    // Whether scans are settled as they go in, where DenseConfig::settle asks for it: not while
+    // the map's own up is still being found.
+    void set_settling(bool on) noexcept { settling_ = on; }
+
+    // How many scans went in raised or lowered, and the largest of those, in metres.
+    std::size_t num_settled() const noexcept { return num_settled_; }
+    float most_settled_m() const noexcept { return most_settled_m_; }
+
     // One scan of such a log added or removed again, outside any keyframe.
     void replay_scan(const DepthFrame& f, const Pose& Tws, int sign) { apply_scan(f, Tws, sign); }
 
 private:
     struct Entry {
         std::vector<DepthFrame> scans; // at most one per sensor index
+        std::vector<Pose> lifts;       // what took each onto the map as it went in (DenseConfig::settle)
         Pose Twc = Pose::Identity();
         bool active = false;
     };
 
     // sign = +1 adds the keyframe's points to the grid, -1 removes them.
-    void apply(const Entry& e, int sign);
+    void apply(Entry& e, int sign);
+    void apply_lifted(Entry& e, std::size_t scan, int sign);
     void apply_scan(const DepthFrame& f, const Pose& Twc, int sign);
 
     DenseConfig cfg_;
@@ -308,6 +344,9 @@ private:
     std::size_t num_active_ = 0;
     std::size_t num_scans_ = 0;
     std::uint64_t revision_ = 0;
+    bool settling_ = true;
+    std::size_t num_settled_ = 0;
+    float most_settled_m_ = 0.0f;
     std::unique_ptr<OccupancyGrid> occ_;
     std::ostream* scan_log_ = nullptr;
 };
