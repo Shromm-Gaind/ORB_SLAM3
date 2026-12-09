@@ -30,6 +30,7 @@ orbslam3_bridge Vocabulary/ORBvoc.txt ros2/orbslam3/config/stereo-inertial/orbsl
 | `--map-disparity-sd px` | 0.5 | The stereo matcher's disparity error, one standard deviation |
 | `--map-fine-m m` | 0.1 | After each window, a second of 120 columns this size about the vehicle (12 m at 0.1 m), for a planner that searches finer than the map's 0.2 m columns; no finer than the occupancy grid's voxels, and 0 for none |
 | `--counts-log` | off | With `--log-dir`, write `counts.bin`: for each finer window, a 36-byte header (time in ns as u64; epoch, voxels a side and levels as u32; the corner's x, y, z and the voxel size as f32) and then, for every voxel with z innermost, how many keyframes hit it and how many saw through it, a byte each, at most 255 |
+| `--preview-hz` | 0 | How often the tracked eye's picture goes out with its keypoints, for a view of what is tracked ("Out: the preview"); 0 never |
 | `--movers-hz` | 0 | How often the tracked pair's newest frame is matched for the watch on what moves and its depth sent to where the poses go (below); 0 never. With the depth goes the optical flow since the picture before (DIS, on the older image first drawn as the newer eye would see a still world of this depth, by the tracked poses), as where each pixel was in it |
 | `--movers-reach-m` | 20 | How far that depth reaches, beyond the map's own |
 | `--scan-log` | off | With `--log-dir` and `--counts-log`, write `scans.bin`: every depth scan as the map takes it or gives it back (`DenseMap::log_scans`), with each counted window's time between them. `occupancy_replay scans.bin counts.bin out.bin [min-hits] [name=value ...]` builds the occupancy grid again from it and writes each of those windows' voxels as `counts.bin` does, each voxel's state before its counts: what a change to the grid makes of a drive already driven. `surface_replay scans.bin counts.bin out.bin [name=value ...]` builds the whole dense map again and writes the ground surface fitted at each of those windows |
@@ -182,6 +183,14 @@ focal length, principal point and focal length times baseline, and the left eye'
 `base_link`; then whole rows of 16-bit millimetres along the optical axis, 0 where there is none.
 A picture goes as several datagrams of at most 60 kB. The receiver puts the picture in the map by
 the pose of its time; `slam-node run --movers` follows what moves in it.
+
+## Out: the preview
+
+With `--preview-hz` the tracked eye's picture goes to where the poses go at half size, its keypoints
+drawn on it (green where the map holds the point, grey where not), as one `VPRV` datagram: the magic,
+the version (u16), the kind (u16, 1), the frame's time in nanoseconds (u64), the picture's width and
+height (u16 each), the JPEG's bytes (u32), then the JPEG. A picture that does not fit a datagram at a
+quality of 30 is not sent.
 
 ## The ahead log
 

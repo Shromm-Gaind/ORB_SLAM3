@@ -45,6 +45,7 @@
 #include <vector>
 
 #include <opencv2/core/core.hpp>
+#include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 #include <opencv2/video/tracking.hpp>
 
@@ -79,6 +80,7 @@ struct Options {
     bool viewer = false;
     bool inertial = false;
     double movers_hz = 0.0;
+    double preview_hz = 0.0;
     double movers_reach_m = 20.0;
     double movers_fovea = 1.0;
     int movers_decimation = 4;
@@ -112,6 +114,7 @@ void Usage()
                  "  --exit-on-end        end when the stream closes; default: connect again\n"
                  "  --viewer             open the Pangolin viewer\n"
                  "  --inertial           stereo-inertial: track with the tracked pair's IMU samples too\n"
+                 "  --preview-hz rate    how often the tracked eye's picture goes out at half size with its keypoints, for a view of what is tracked (0: never)\n"
                  "  --movers-hz rate     how often the tracked pair's depth goes out for the watch on what moves (0: never)\n"
                  "  --movers-decimation n one pixel in n each way of that depth goes out (4, as the map's). Finer was tried: at 2 the points' errors are alike, and a hundred clumps of trees a drive are taken for movers\n"
                  "  --stereo-odometry    find each frame's step from the one before it by the two frames' stereo points alone, and take it where the local map cannot track the frame or steps otherwise\n"
@@ -140,6 +143,42 @@ void Usage()
                  "                       hit each and how many saw through it (bridge/README.md)\n"
                  "  --ahead-log          with --log-dir, write ahead.bin and ahead_cloud.bin: what the occupancy grid\n"
                  "                       and the dense cloud know of each column round the vehicle (bridge/README.md)\n";
+}
+
+// The tracked eye's picture at half size with its keypoints, those held in the map green and the
+// rest grey, as a JPEG in one datagram (bridge/README.md).
+void SendPreview(const cv::Mat& left, const std::vector<cv::KeyPoint>& keys, const std::vector<ORB_SLAM3::MapPoint*>& held,
+                 std::uint64_t stamp_ns, int fd, const addrinfo* to)
+{
+    constexpr std::size_t kHeaderBytes = 24, kMostBytes = 60000;
+    cv::Mat small, picture;
+    cv::resize(left, small, cv::Size(), 0.5, 0.5, cv::INTER_AREA);
+    cv::cvtColor(small, picture, cv::COLOR_GRAY2BGR);
+    for (std::size_t i = 0; i < keys.size(); ++i)
+    {
+        const bool in_map = i < held.size() && held[i] != nullptr;
+        cv::circle(picture, cv::Point2f(0.5f * keys[i].pt.x, 0.5f * keys[i].pt.y), in_map ? 3 : 2,
+                   in_map ? cv::Scalar(90, 230, 60) : cv::Scalar(150, 150, 150), 1, cv::LINE_AA);
+    }
+    std::vector<std::uint8_t> jpeg;
+    for (const int quality: {70, 50, 30})
+    {
+        cv::imencode(".jpg", picture, jpeg, {cv::IMWRITE_JPEG_QUALITY, quality});
+        if (jpeg.size() + kHeaderBytes <= kMostBytes)
+            break;
+    }
+    if (jpeg.size() + kHeaderBytes > kMostBytes)
+        return;
+    std::vector<std::uint8_t> datagram(kHeaderBytes + jpeg.size());
+    std::memcpy(datagram.data(), "VPRV", 4);
+    bridge::Write<std::uint16_t>(datagram.data(), 4, bridge::kVersion);
+    bridge::Write<std::uint16_t>(datagram.data(), 6, 1);
+    bridge::Write<std::uint64_t>(datagram.data(), 8, stamp_ns);
+    bridge::Write<std::uint16_t>(datagram.data(), 16, static_cast<std::uint16_t>(picture.cols));
+    bridge::Write<std::uint16_t>(datagram.data(), 18, static_cast<std::uint16_t>(picture.rows));
+    bridge::Write<std::uint32_t>(datagram.data(), 20, static_cast<std::uint32_t>(jpeg.size()));
+    std::memcpy(datagram.data() + kHeaderBytes, jpeg.data(), jpeg.size());
+    sendto(fd, datagram.data(), datagram.size(), 0, to->ai_addr, to->ai_addrlen);
 }
 
 bool Parse(int argc, char** argv, Options& o)
@@ -178,6 +217,7 @@ bool Parse(int argc, char** argv, Options& o)
         else if (a == "--map-disparity-sd") { std::string v; if (!value(v)) return false; o.map_disparity_sd = std::atof(v.c_str()); }
         else if (a == "--map-after-m") { std::string v; if (!value(v)) return false; o.map_after_m = std::atof(v.c_str()); }
         else if (a == "--map-settle-s") { std::string v; if (!value(v)) return false; o.map_settle_s = std::atof(v.c_str()); }
+        else if (a == "--preview-hz") { std::string v; if (!value(v)) return false; o.preview_hz = std::atof(v.c_str()); }
         else if (a == "--movers-hz") { std::string v; if (!value(v)) return false; o.movers_hz = std::atof(v.c_str()); }
         else if (a == "--movers-decimation") { std::string v; if (!value(v)) return false; o.movers_decimation = std::max(1, std::atoi(v.c_str())); }
         else if (a == "--movers-fovea") { std::string v; if (!value(v)) return false; o.movers_fovea = std::atof(v.c_str()); }
@@ -1239,6 +1279,7 @@ int main(int argc, char** argv)
     double gazeT = 0;
     auto lastReport = std::chrono::steady_clock::now();
     std::uint64_t reportedAt = 0;
+    std::uint64_t previewed = 0;
     Frame frame;
     while (!gStop && !slam.isShutDown())
     {
@@ -1267,6 +1308,11 @@ int main(int argc, char** argv)
         const float trackMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - started).count();
         ++tracked;
         trackMsSum += trackMs;
+        if (options.preview_hz > 0 && outFd >= 0 && (previewed == 0 || static_cast<double>(h.sim_time_ns - previewed) * 1e-9 >= 1.0 / options.preview_hz))
+        {
+            previewed = h.sim_time_ns;
+            SendPreview(frame.left, slam.GetTrackedKeyPointsUn(), slam.GetTrackedMapPoints(), h.sim_time_ns, outFd, outInfo);
+        }
         if (matches.is_open())
         {
             std::size_t held = 0;
