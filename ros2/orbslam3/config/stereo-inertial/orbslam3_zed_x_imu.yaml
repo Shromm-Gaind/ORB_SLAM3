@@ -1,0 +1,250 @@
+%YAML:1.0
+# orbslam3_zed_x_imu.yaml: a ZED X (S/N 41785026) at 960 x 600 (SVGA), rectified by its SDK, with
+# its IMU at 200 Hz, as tools/zed-stream sends it; orbslam3_stereo_far_imu.yaml with the camera, the
+# IMU and what a real picture wants changed. The ZED X Mini beside it is the dense map's second
+# sensor, its baseline and its place from the stream.
+#
+# The intrinsics, the baseline and the camera's place in the IMU's frame are what the SDK gave for
+# this camera (zed_stream prints them as it opens it); another camera wants its own. The IMU's
+# noise is what it showed lying still for 8 s (gyro 0.003 rad/s, accelerometer 0.019 m/s^2 a
+# sample), about three times over; its walks are guesses.
+
+File.version: "1.0"
+Camera.type: "PinHole"
+
+Camera1.fx: 363.166
+Camera1.fy: 363.166
+Camera1.cx: 480.868
+Camera1.cy: 303.348
+
+Camera1.k1: 0.0
+Camera1.k2: 0.0
+Camera1.p1: 0.0
+Camera1.p2: 0.0
+
+Camera2.fx: 363.166
+Camera2.fy: 363.166
+Camera2.cx: 480.868
+Camera2.cy: 303.348
+
+Camera2.k1: 0.0
+Camera2.k2: 0.0
+Camera2.p1: 0.0
+Camera2.p2: 0.0
+
+Camera.width: 960
+Camera.height: 600
+
+Camera.fps: 15
+
+Camera.RGB: 1
+
+Stereo.ThDepth: 40.0
+Stereo.T_c1_c2: !!opencv-matrix
+  rows: 4
+  cols: 4
+  dt: f
+  data: [1.0, 0.0, 0.0, 0.119908,
+         0.0, 1.0, 0.0, 0.0,
+         0.0, 0.0, 1.0, 0.0,
+         0.0, 0.0, 0.0, 1.0]
+
+# The left eye in its own IMU's frame. The pair is a ZED X, whose IMU the simulator puts at the
+# left eye with x along its view, y to its left and z up ([stereo_stream] imu).
+IMU.T_b_c1: !!opencv-matrix
+  rows: 4
+  cols: 4
+  dt: f
+  data: [0.0, 0.0, 1.0, 0.0,
+         -1.0, 0.0, 0.0, -0.035649,
+         0.0, -1.0, 0.0, -0.000147,
+         0.0, 0.0, 0.0, 1.0]
+
+# The ZED X's IMU at 400 Hz: 0.10 dps and 3.2 mg of noise a sample, which over sqrt(400 Hz) are
+# 8.7e-5 rad/s/sqrt(Hz) and 1.57e-3 m/s^2/sqrt(Hz); both doubled here, as is usual, for what the
+# white-noise model leaves out (the sensitivity error, the vehicle's vibration).
+IMU.NoiseGyro: 6.0e-4
+IMU.NoiseAcc: 4.0e-3
+IMU.GyroWalk: 1.0e-5
+IMU.AccWalk: 2.0e-4
+IMU.Frequency: 200.0
+# Begin the map without waiting for the IMU to feel an acceleration: the vehicle stands still
+# until it has a pose to drive on.
+IMU.fastInit: 1
+
+# VERBOSITY LEVEL
+System.Verbose: 1
+# pangolin viewer
+System.Viewer: 1
+
+# Feature extraction
+# [ST] ACTIVE. Total detection budget across all pyramid levels, split
+# geometrically per level by mnFeaturesPerLevel (unchanged from stock).
+# At 2000 with nLevels 8 that allocates ~436 at L0 down to ~125 at L7.
+# Distinct from the hybrid frontend's N_target active-track count (§8,
+# 1000)! That parameter does not exist yet, it arrives with the
+# Tracking.cc integration. 2000 is a reasonable extractor budget for
+# 1280x720;
+ORBextractor.nFeatures: 2000
+
+# [ST] ACTIVE and load-bearing. Must be 1.2. This is s_p in §4.5.2, and
+# it sets both the descriptor pyramid and kp.size = 31 * 1.2^l, which
+# PredictScale, r_TLM(l) and the BA information matrix all assume.
+ORBextractor.scaleFactor: 1.2
+
+# [ST] ACTIVE and load-bearing. 8 levels gives the 1.2^7 = 3.58x standoff
+# window measured in §12.6. Reducing this narrows the range of revisit
+# distances at which a landmark can still be matched.
+ORBextractor.nLevels: 8
+
+# [ST] IGNORED under Shi-Tomasi. Selection is by rank (per-level target +
+# quadtree on lambda2), so there is no threshold to tune, §12.4 measured
+# lambda2 RISING with level, which is why the adaptive-threshold approach
+# was dropped. Left in place because the FAST fallback path still reads
+# them, and because they must stay identical across the A/B.
+ORBextractor.iniThFAST: 20
+ORBextractor.minThFAST: 7
+
+loopClosing: 1
+LoopClosing.bruteForce: 0
+
+# [ST] THE DETECTOR SWITCH.
+#   1 = Shi-Tomasi (hybrid frontend)
+#   0 = FAST (stock ORB-SLAM3)
+ORBextractor.useShiTomasi: 0
+
+Hybrid.kltMinEig: 1.0e-4      # KLT minEigThreshold; OpenCV default is 1.0e-4
+
+# Hybrid frontend (§8). Optional: absent keys fall back to HybridConfig defaults.
+Hybrid.shadowMode: 0          # run alongside stock tracking, log only FOR LOG ONLY
+Hybrid.takeover: 0 # takeover stock tracking, only frame-frame association
+
+# Step 1-3
+Hybrid.kltLevels: 3           # L
+Hybrid.kltWindow: 21          # |Omega|, square
+Hybrid.fbThreshold: 1.0       # theta_FB, px
+Hybrid.ransacPx: 3.0          # theta_RANSAC, Sampson px
+
+# Step 4
+Hybrid.maskRadius: 10         # r_mask
+Hybrid.minTrackAge: 3         # a_min
+Hybrid.localQualityScale: 0.3 # kappa
+
+# Step 5 (revised values, §12.1/§12.2)
+Hybrid.enableReid: 0           # master ablation switch
+Hybrid.dormantHorizon: 10     # Delta_dormant
+Hybrid.reidRadius: 10.0       # r_reid
+Hybrid.thetaBase: 63          # theta_base, /256
+Hybrid.thetaSlope: 1.2        # beta, bits/frame
+Hybrid.thetaCap: 86           # theta_cap, /256
+Hybrid.secondBestMargin: 0    # delta, 0 = gate off
+Hybrid.useRepresentative: 1
+Hybrid.multiscale: 1          # per-octave detection (0 = level-0-only ablation)
+Hybrid.minDeficitFraction: 0.0   # 0.10 amortises detection; 0 = every frame
+
+# Step 5b (§4.7) — TrackLocalMap replacement
+Hybrid.tlmRadius: 3.0          # r_TLM at octave 0, px; ×1.2^ℓ, ×th (§8: 2–4)
+Hybrid.tlmHamming: 50          # θ_TLM
+Hybrid.tlmMargin: 0            # δ for 5b, 0 = off
+Hybrid.tlmOctaveGate: 1        # |kp.octave − predicted| ≤ 1, as stock
+# §5.4 — dormant buffer stores death-time snapshot (0) or medoid (1, PoC)
+Hybrid.dormantStoreRepresentative: 0
+
+# Dense mapping (keyframe-anchored dense cloud from the depth image).
+# 0 or absent = off: no thread, no depth subscription, nothing changes.
+DenseMapping.enabled: 1
+DenseMapping.decimation: 4            # keep 1 depth pixel per NxN block (960x600 -> 240x150)
+DenseMapping.minDepth: 0.2            # m
+DenseMapping.maxDepth: 16.0            # m
+DenseMapping.voxelSize: 0.05          # m
+DenseMapping.minVoxelPoints: 1        # raise to 2-3 on noisy real depth
+DenseMapping.reintegrateTrans: 0.02   # m; re-integrate a keyframe whose pose moved more than this
+DenseMapping.reintegrateRotDeg: 0.25  # deg; ... or rotated more than this
+DenseMapping.depthBufferFrames: 32    # recent depth frames kept for keyframe matching
+DenseMapping.syncTolerance: 0.005     # s; max |t_depth - t_keyframe|
+DenseMapping.pollPeriodMs: 50
+DenseMapping.maxReintegrationsPerCycle: 20
+DenseMapping.savePath: "dense_map.ply"   # written at shutdown; "" = do not save
+
+# Occupancy grid: ray-casts each keyframe's depth into free / occupied voxels.
+# 0 or absent = off (only the dense cloud above is built).
+DenseMapping.occupancy: 1
+DenseMapping.occVoxelSize: 0.10       # m
+DenseMapping.occRayStride: 2          # free-space rays: 1 in every NxN decimated pixels
+DenseMapping.occProbHit: 0.70         # sensor model (probabilities, as in OctoMap)
+DenseMapping.occProbMiss: 0.40
+DenseMapping.occProbMin: 0.12         # clamping
+DenseMapping.occProbMax: 0.97
+DenseMapping.occThreshold: 0.50       # occupied when p > this
+DenseMapping.occSurfaceMargin: 1.0    # voxels: a free ray stops this clear of the surface it ends on (0 = off)
+DenseMapping.occDisparityMargin: 0.5  # px of disparity: ... and this far short in depth, z^2/fb each (0 = off)
+DenseMapping.occTooNearHits: 3        # a depth pixel is dropped when its ray meets a voxel this many scans have hit nearer than minDepth and a voxel: the matcher gives no depth that near, only a wrong longer one (0 = off)
+DenseMapping.occSavePath: "occupied_voxels.ply"   # written at shutdown; "" = do not save
+DenseMapping.settle: 1                 # a scan goes in raised or lowered to lie on the ground the map holds: a pose a hand low otherwise lays a second ground under the first, and the first is then an obstacle (needs z up: done once the IMU's map has had its second inertial adjustment)
+DenseMapping.settleReach: 0.5         # m; how far up or down the map's ground is looked for
+DenseMapping.settleLeast: 0.05        # m; less than this apart is left
+
+# Second depth camera fused into the same map. Sensor 1 is the camera SLAM tracks
+# (this file's Camera1); its depth arrives on camera/depth. Sensor 2 arrives on
+# camera/depth2. numSensors: 1 (or absent) = single camera, as before.
+DenseMapping.numSensors: 2
+DenseMapping.rangeWeighting: 1        # weight points by stereo depth accuracy, (f*b / z^2)^2
+DenseMapping.motionCompensation: 1    # move sensor 2's image by the tracked motion between its
+                                      # exposure and the keyframe's (the two pairs are not synchronised)
+DenseMapping.sensor1.minDepth: 0.2
+# Depth is taken only as far as a quarter pixel of disparity is under 0.4 m of it (z^2 / fb): the
+# far pair to 8 m, the near pair to 5.5 m. Beyond that a trunk's hits strew a metre along their
+# rays, and a planner's map of them shuts the gaps between the trees.
+DenseMapping.sensor1.maxDepth: 8.0
+# Sensor 2 = stereo_near: 50 mm baseline, mounted 3.5 cm right of and 7 cm below
+# stereo_far's left eye, pitched 20 deg down.
+DenseMapping.sensor2.baseline: 0.0498416
+DenseMapping.sensor2.minDepth: 0.2
+DenseMapping.sensor2.maxDepth: 5.5
+DenseMapping.sensor2.syncTolerance: 0.035   # s; half a frame at 15 Hz
+# Pose of stereo_near's left optical frame in stereo_far's left optical frame
+# ( = inv(IMU.T_b_c1 of the far file) * IMU.T_b_c1 of the near file ).
+DenseMapping.sensor2.T_c1_s: !!opencv-matrix
+  rows: 4
+  cols: 4
+  dt: f
+  data: [1.0, 0.0, 0.0, 0.035,
+         0.0, 0.9396926, 0.3420201, 0.07,
+         0.0, -0.3420201, 0.9396926, 0.0,
+         0.0, 0.0, 0.0, 1.0]
+
+DenseMapping.sensor1.depthSource: "stereo"
+DenseMapping.stereo.paths: 8
+DenseMapping.stereo.censusSlack: 0
+DenseMapping.stereo.refine: 1
+# Coarse to fine: the whole range searched on the picture halved `pyramid` times, then 32
+# disparities about that answer at each larger size. fovea is the part of each side of what the
+# size below searched that each size searches, about where the vehicle turns and what moves; at
+# 0.5 every size searches as many pixels, a column down the pyramid, and the rest keeps the
+# coarser answer. With 2 halvings tracking broke up in 1 drive of 4 past the oncoming truck, as
+# it did in 1 of 9 with 1, so it is 1 until more drives tell them apart; with 3 the far pair
+# loses a fifth of its depth at an eighth of its size.
+# The fovea is the map's alone: the watch on what moves matches its whole picture unless the
+# bridge is told otherwise (--movers-fovea)
+DenseMapping.stereo.coarseToFine: 1
+DenseMapping.stereo.pyramid: 1
+DenseMapping.stereo.fovea: 0.5
+# With pyramid 2 or more, 1 keeps the fovea to the picture's own size and has the sizes between
+# search the whole of theirs: what pyramid 1 covers, from a whole search a quarter the size. On
+# the simulator's true disparities it errs as pyramid 1 does, and on an Orin NX takes 66 ms
+# where that takes 80. Not yet driven
+DenseMapping.stereo.foveaTopOnly: 0
+DenseMapping.stereo.backend: "sycl"
+DenseMapping.sensor2.depthSource: "stereo"
+
+Viewer.KeyFrameSize: 0.05
+Viewer.KeyFrameLineWidth: 1.0
+Viewer.GraphLineWidth: 0.9
+Viewer.PointSize: 2.0
+Viewer.CameraSize: 0.08
+Viewer.CameraLineWidth: 3.0
+Viewer.ViewpointX: 0.0
+Viewer.ViewpointY: -0.7
+Viewer.ViewpointZ: -1.8
+Viewer.ViewpointF: 500.0
+Viewer.imageViewScale: 1.0
