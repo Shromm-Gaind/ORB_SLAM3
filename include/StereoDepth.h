@@ -44,6 +44,8 @@
 
 #pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -108,6 +110,18 @@ public:
         return false;
     }
 
+    // The whole of a match on the device, from the two pictures to the left
+    // eye's disparity: `halvings` sizes below the picture's, each size's
+    // window laid out by stereo::fovea_window about (look_x, look_y), the
+    // last of them left in `fovea`. Returns false if it could not be done
+    // (the caller then runs the stages).
+    virtual bool match(const std::uint8_t* left, const std::uint8_t* right, int width, int height, int levels,
+                       const StereoConfig& cfg, int halvings, float look_x, float look_y, StereoWindow& fovea,
+                       float* disparity)
+    {
+        return false;
+    }
+
     // Refine in place the flow along the row from image `from` to image
     // `to` (pixels; negative is leftwards). Returns false if it could not.
     virtual bool flow(const std::uint8_t* from, const std::uint8_t* to, int width, int height, float* u) = 0;
@@ -127,6 +141,27 @@ constexpr int kMostLevels = 1024;
 
 // The disparities a windowed search covers at each pixel.
 constexpr int kWindowLevels = 32;
+
+// The window a size of the pyramid searches: the `part` of each side of what
+// the size below it searched (`below`, at that size), about the point looked
+// at, which is given at full size and `halving` sizes above this one.
+inline StereoWindow fovea_window(const StereoWindow& below, int width, int height, float part, float look_x,
+                                 float look_y, int halving)
+{
+    const int room_x = 2 * below.x, room_y = 2 * below.y;
+    const int room_width = std::min(2 * below.width, width - room_x), room_height = std::min(2 * below.height, height - room_y);
+    const float scale = 1.0f / static_cast<float>(1 << halving);
+    StereoWindow window;
+    window.width = std::min(room_width, std::max(kWindowLevels, static_cast<int>(std::lround(part * room_width))));
+    window.height = std::min(room_height, std::max(kWindowLevels, static_cast<int>(std::lround(part * room_height))));
+    const float left_edge = std::isfinite(look_x) ? look_x * scale - 0.5f * static_cast<float>(window.width) : 0.0f;
+    const float top_edge = std::isfinite(look_y) ? look_y * scale - 0.5f * static_cast<float>(window.height) : 0.0f;
+    window.x = static_cast<int>(std::min(std::max(left_edge, static_cast<float>(room_x)),
+                                         static_cast<float>(room_x + room_width - window.width)));
+    window.y = static_cast<int>(std::min(std::max(top_edge, static_cast<float>(room_y)),
+                                         static_cast<float>(room_y + room_height - window.height)));
+    return window;
+}
 
 // A picture at half its size each way, each pixel the mean of four.
 void halved(const std::uint8_t* picture, int width, int height, std::vector<std::uint8_t>& half);
@@ -158,6 +193,15 @@ void flows_agreed(int width, const std::vector<float>& to_right, const std::vect
 
 } // namespace stereo
 
+// Where a match's milliseconds went: halving the pictures, the whole range
+// at the smallest size, laying out the windows, the windowed searches,
+// dropping specks, the flows' starts, the two flows, and their agreement.
+struct StereoTimes {
+    double pyramid = 0, coarse = 0, windows = 0, windowed = 0, specks = 0, flow_starts = 0, flow = 0, agreed = 0;
+    // The whole match where the device did all of it (the others are then zero).
+    double device = 0;
+};
+
 class StereoMatcher {
 public:
     // fb is focal length (pixels) x baseline (metres). Disparities are
@@ -187,6 +231,8 @@ public:
     int levels() const noexcept { return levels_; }
     // The backend that did the matching of the last call.
     const char* backend() const noexcept { return last_backend_; }
+    // Where the last call's time went.
+    const StereoTimes& times() const noexcept { return times_; }
 
 private:
     int width_, height_, levels_;
@@ -195,8 +241,10 @@ private:
     std::unique_ptr<StereoBackend> device_;
     std::unique_ptr<StereoBackend> cpu_;
     const char* last_backend_ = "cpu";
+    StereoTimes times_;
     bool match(const std::uint8_t* left, const std::uint8_t* right);
     bool match_coarse_to_fine(const std::uint8_t* left, const std::uint8_t* right);
+    int halvings_wanted() const;
 
     // The picture at one size of the pyramid, and what is found there.
     struct Size {

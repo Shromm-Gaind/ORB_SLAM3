@@ -12,7 +12,9 @@
 //
 // A line of JSON a way: the milliseconds a match (the first, which builds the kernels, left out),
 // the share of the picture with a disparity, and the share of the pixels both it and `full` have
-// a disparity at where the two are within a pixel, over the picture and over the fovea alone.
+// a disparity at where the two are within a pixel, over the picture and over the fovea alone. And
+// each stage's mean milliseconds (StereoTimes). With ORB_SLAM3_STEREO_PROFILE in the environment
+// the GPU backend also waits for and times each of its own stages, and prints their sums.
 
 #include <algorithm>
 #include <chrono>
@@ -147,6 +149,7 @@ int main(int argc, char** argv)
         const std::string where = device ? device->name() : "cpu";
         dense_mapping::StereoMatcher matcher(width, height, pairs[0].fb, nearest, farthest, way.cfg, std::move(device));
         std::vector<double> ms;
+        dense_mapping::StereoTimes spent;
         double valid = 0, agreed = 0, both = 0, agreed_fovea = 0, both_fovea = 0;
         dense_mapping::StereoWindow window;
         for (std::size_t i = 0; i < pairs.size(); ++i)
@@ -154,7 +157,19 @@ int main(int argc, char** argv)
             const auto began = std::chrono::steady_clock::now();
             const std::vector<float>& disparity = matcher.disparity(pairs[i].left.data(), pairs[i].right.data());
             if (i > 0)
+            {
                 ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count());
+                const dense_mapping::StereoTimes& t = matcher.times();
+                spent.pyramid += t.pyramid;
+                spent.coarse += t.coarse;
+                spent.windows += t.windows;
+                spent.windowed += t.windowed;
+                spent.specks += t.specks;
+                spent.flow_starts += t.flow_starts;
+                spent.flow += t.flow;
+                spent.agreed += t.agreed;
+                spent.device += t.device;
+            }
             if (way.name == "full")
                 reference[i] = disparity;
             else
@@ -177,6 +192,7 @@ int main(int argc, char** argv)
                 }
         }
         const double pixels = static_cast<double>(pairs.size()) * width * height;
+        const double n = static_cast<double>(ms.size());
         double mean = 0;
         for (const double m: ms)
             mean += m / static_cast<double>(ms.size());
@@ -185,7 +201,10 @@ int main(int argc, char** argv)
                   << ", \"frames\": " << pairs.size() << ", \"ms_mean\": " << mean << ", \"ms_median\": " << Quantile(ms, 0.5)
                   << ", \"ms_p95\": " << Quantile(ms, 0.95) << ", \"valid\": " << valid / pixels << ", \"agrees\": "
                   << (both > 0 ? agreed / both : 0.0) << ", \"agrees_in_fovea\": " << (both_fovea > 0 ? agreed_fovea / both_fovea : 0.0)
-                  << "}" << std::endl;
+                  << ", \"stages_ms\": {\"pyramid\": " << spent.pyramid / n << ", \"coarse\": " << spent.coarse / n << ", \"windows\": "
+                  << spent.windows / n << ", \"windowed\": " << spent.windowed / n << ", \"specks\": " << spent.specks / n
+                  << ", \"flow_starts\": " << spent.flow_starts / n << ", \"flow\": " << spent.flow / n << ", \"agreed\": "
+                  << spent.agreed / n << ", \"device\": " << spent.device / n << "}}" << std::endl;
     }
     return 0;
 }
