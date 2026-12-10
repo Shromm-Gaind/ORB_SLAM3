@@ -233,6 +233,9 @@ bool DenseMapping::LoadConfig(const std::string& strSettingsFile, dense_mapping:
         cfg.stereo_pyramid = std::min(6, std::max(1, cfg.stereo_pyramid));
         readOptional(fs, "DenseMapping.stereo.fovea", cfg.stereo_fovea);
         cfg.stereo_fovea = std::min(1.0f, std::max(0.1f, cfg.stereo_fovea));
+        int foveaTopOnly = cfg.stereo_fovea_top_only ? 1 : 0;
+        readOptional(fs, "DenseMapping.stereo.foveaTopOnly", foveaTopOnly);
+        cfg.stereo_fovea_top_only = foveaTopOnly != 0;
         readOptional(fs, "DenseMapping.stereo.backlog", cfg.stereo_backlog);
         {
             cv::FileNode node = fs["DenseMapping.stereo.backend"];
@@ -470,6 +473,7 @@ void DenseMapping::MatchStereo(Pending& p)
         cfg.coarse_to_fine = mCfg.stereo_coarse_to_fine;
         cfg.pyramid = mCfg.stereo_pyramid;
         cfg.fovea = mCfg.stereo_fovea;
+        cfg.fovea_at_full_size_only = mCfg.stereo_fovea_top_only;
         std::unique_ptr<dense_mapping::StereoBackend> device;
         if (mCfg.stereo_backend == "sycl")
         {

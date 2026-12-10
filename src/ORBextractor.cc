@@ -61,6 +61,7 @@
 #include <opencv2/highgui/highgui.hpp>
 #include <opencv2/features2d/features2d.hpp>
 #include <opencv2/imgproc/imgproc.hpp>
+#include <thread>
 #include <vector>
 #include <iostream>
 #include <algorithm>   
@@ -840,13 +841,26 @@ namespace ORB_SLAM3
         return vResultKeys;
     }
 
+    // Each part of a piece of work on a thread of its own, the first part on the caller's.
+    template <typename Work>
+    static void EachLevel(int nLevels, Work work)
+    {
+        std::vector<std::thread> vThreads;
+        vThreads.reserve(nLevels);
+        for(int level=1; level<nLevels; level++)
+            vThreads.emplace_back(work, level);
+        work(0);
+        for(std::thread &t : vThreads)
+            t.join();
+    }
+
     void ORBextractor::ComputeKeyPointsOctTree(vector<vector<KeyPoint> >& allKeypoints)
     {
         allKeypoints.resize(nlevels);
 
         const float W = 35;
 
-        for (int level = 0; level < nlevels; ++level)
+        EachLevel(nlevels, [&](int level)
         {
             const int minBorderX = EDGE_THRESHOLD-3;
             const int minBorderY = minBorderX;
@@ -864,74 +878,82 @@ namespace ORB_SLAM3
             const int wCell = ceil(width/nCols);
             const int hCell = ceil(height/nRows);
 
-            for(int i=0; i<nRows; i++)
+            // The rows of cells in bands side by side, the larger levels in more of them
+            const int nBands = std::max(1, std::min(nRows, level==0 ? 4 : (level<=2 ? 2 : 1)));
+            vector<vector<cv::KeyPoint> > vBandKeys(nBands);
+            EachLevel(nBands, [&](int band)
             {
-                const float iniY =minBorderY+i*hCell;
-                float maxY = iniY+hCell+6;
-
-                if(iniY>=maxBorderY-3)
-                    continue;
-                if(maxY>maxBorderY)
-                    maxY = maxBorderY;
-
-                for(int j=0; j<nCols; j++)
+                for(int i=band*nRows/nBands; i<(band+1)*nRows/nBands; i++)
                 {
-                    const float iniX =minBorderX+j*wCell;
-                    float maxX = iniX+wCell+6;
-                    if(iniX>=maxBorderX-6)
+                    const float iniY =minBorderY+i*hCell;
+                    float maxY = iniY+hCell+6;
+
+                    if(iniY>=maxBorderY-3)
                         continue;
-                    if(maxX>maxBorderX)
-                        maxX = maxBorderX;
+                    if(maxY>maxBorderY)
+                        maxY = maxBorderY;
 
-                    vector<cv::KeyPoint> vKeysCell;
+                    for(int j=0; j<nCols; j++)
+                    {
+                        const float iniX =minBorderX+j*wCell;
+                        float maxX = iniX+wCell+6;
+                        if(iniX>=maxBorderX-6)
+                            continue;
+                        if(maxX>maxBorderX)
+                            maxX = maxBorderX;
 
-                    FAST(mvImagePyramid[level].rowRange(iniY,maxY).colRange(iniX,maxX),
-                         vKeysCell,iniThFAST,true);
+                        vector<cv::KeyPoint> vKeysCell;
 
-                    /*if(bRight && j <= 13){
-                        FAST(mvImagePyramid[level].rowRange(iniY,maxY).colRange(iniX,maxX),
-                             vKeysCell,10,true);
-                    }
-                    else if(!bRight && j >= 16){
-                        FAST(mvImagePyramid[level].rowRange(iniY,maxY).colRange(iniX,maxX),
-                             vKeysCell,10,true);
-                    }
-                    else{
                         FAST(mvImagePyramid[level].rowRange(iniY,maxY).colRange(iniX,maxX),
                              vKeysCell,iniThFAST,true);
-                    }*/
 
-
-                    if(vKeysCell.empty())
-                    {
-                        FAST(mvImagePyramid[level].rowRange(iniY,maxY).colRange(iniX,maxX),
-                             vKeysCell,minThFAST,true);
                         /*if(bRight && j <= 13){
                             FAST(mvImagePyramid[level].rowRange(iniY,maxY).colRange(iniX,maxX),
-                                 vKeysCell,5,true);
+                                 vKeysCell,10,true);
                         }
                         else if(!bRight && j >= 16){
                             FAST(mvImagePyramid[level].rowRange(iniY,maxY).colRange(iniX,maxX),
-                                 vKeysCell,5,true);
+                                 vKeysCell,10,true);
                         }
                         else{
                             FAST(mvImagePyramid[level].rowRange(iniY,maxY).colRange(iniX,maxX),
-                                 vKeysCell,minThFAST,true);
+                                 vKeysCell,iniThFAST,true);
                         }*/
-                    }
 
-                    if(!vKeysCell.empty())
-                    {
-                        for(vector<cv::KeyPoint>::iterator vit=vKeysCell.begin(); vit!=vKeysCell.end();vit++)
+
+                        if(vKeysCell.empty())
                         {
-                            (*vit).pt.x+=j*wCell;
-                            (*vit).pt.y+=i*hCell;
-                            vToDistributeKeys.push_back(*vit);
+                            FAST(mvImagePyramid[level].rowRange(iniY,maxY).colRange(iniX,maxX),
+                                 vKeysCell,minThFAST,true);
+                            /*if(bRight && j <= 13){
+                                FAST(mvImagePyramid[level].rowRange(iniY,maxY).colRange(iniX,maxX),
+                                     vKeysCell,5,true);
+                            }
+                            else if(!bRight && j >= 16){
+                                FAST(mvImagePyramid[level].rowRange(iniY,maxY).colRange(iniX,maxX),
+                                     vKeysCell,5,true);
+                            }
+                            else{
+                                FAST(mvImagePyramid[level].rowRange(iniY,maxY).colRange(iniX,maxX),
+                                     vKeysCell,minThFAST,true);
+                            }*/
                         }
-                    }
 
+                        if(!vKeysCell.empty())
+                        {
+                            for(vector<cv::KeyPoint>::iterator vit=vKeysCell.begin(); vit!=vKeysCell.end();vit++)
+                            {
+                                (*vit).pt.x+=j*wCell;
+                                (*vit).pt.y+=i*hCell;
+                                vBandKeys[band].push_back(*vit);
+                            }
+                        }
+
+                    }
                 }
-            }
+            });
+            for(const vector<cv::KeyPoint> &vKeys : vBandKeys)
+                vToDistributeKeys.insert(vToDistributeKeys.end(), vKeys.begin(), vKeys.end());
 
             vector<KeyPoint> & keypoints = allKeypoints[level];
             keypoints.reserve(nfeatures);
@@ -950,11 +972,8 @@ namespace ORB_SLAM3
                 keypoints[i].octave=level;
                 keypoints[i].size = scaledPatchSize;
             }
-        }
-
-        // compute orientations
-        for (int level = 0; level < nlevels; ++level)
             computeOrientation(mvImagePyramid[level], allKeypoints[level], umax);
+        });
     }
 
     // -----------------------------------------------------------------
@@ -1329,7 +1348,19 @@ namespace ORB_SLAM3
         //_keypoints.reserve(nkeypoints);
         _keypoints = vector<cv::KeyPoint>(nkeypoints);
 
-        int offset = 0;
+        // Each level's picture blurred and its descriptors computed, the levels side by side
+        vector<Mat> vLevelDescriptors(nlevels);
+        EachLevel(nlevels, [&](int level)
+        {
+            vector<KeyPoint>& keypoints = allKeypoints[level];
+            if(keypoints.empty())
+                return;
+            Mat workingMat = mvImagePyramid[level].clone();
+            GaussianBlur(workingMat, workingMat, Size(7, 7), 2, 2, BORDER_REFLECT_101);
+            vLevelDescriptors[level] = cv::Mat((int)keypoints.size(), 32, CV_8U);
+            computeDescriptors(workingMat, keypoints, vLevelDescriptors[level], pattern);
+        });
+
         //Modified for speeding up stereo fisheye matching
         int monoIndex = 0, stereoIndex = nkeypoints-1;
         for (int level = 0; level < nlevels; ++level)
@@ -1340,16 +1371,7 @@ namespace ORB_SLAM3
             if(nkeypointsLevel==0)
                 continue;
 
-            // preprocess the resized image
-            Mat workingMat = mvImagePyramid[level].clone();
-            GaussianBlur(workingMat, workingMat, Size(7, 7), 2, 2, BORDER_REFLECT_101);
-
-            // Compute the descriptors
-            //Mat desc = descriptors.rowRange(offset, offset + nkeypointsLevel);
-            Mat desc = cv::Mat(nkeypointsLevel, 32, CV_8U);
-            computeDescriptors(workingMat, keypoints, desc, pattern);
-
-            offset += nkeypointsLevel;
+            Mat& desc = vLevelDescriptors[level];
 
 
             float scale = mvScaleFactor[level]; //getScale(level, firstLevel, scaleFactor);

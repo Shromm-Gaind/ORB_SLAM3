@@ -766,6 +766,7 @@ void WatchMovers(double hz, float reach, int decimation, const dense_mapping::De
             cfg.coarse_to_fine = config.stereo_coarse_to_fine;
             cfg.pyramid = config.stereo_pyramid;
             cfg.fovea = config.stereo_fovea;
+            cfg.fovea_at_full_size_only = config.stereo_fovea_top_only;
             std::unique_ptr<dense_mapping::StereoBackend> device;
             if (config.stereo_backend == "sycl")
                 device = dense_mapping::make_sycl_stereo_backend();

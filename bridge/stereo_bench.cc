@@ -1,6 +1,7 @@
 // The stereo matcher timed on the frames of a recorded stereo stream (StereoStream.h), three ways:
 // the whole range searched at full size (full), coarse to fine with one halving and a fovea
-// (fovea), and coarse to fine with two halvings, a column down the pyramid (column).
+// (fovea), coarse to fine with two halvings, a column down the pyramid (column), and the fovea's
+// cover from two halvings, the middle size searched whole (fovea2).
 //
 //   stereo_bench stream.bin [name=value ...]
 //
@@ -130,11 +131,15 @@ int main(int argc, char** argv)
     base.eight_paths = paths == 8;
     base.census_slack = slack;
     base.refine = refine;
-    std::vector<Way> ways(3, Way{"full", base});
+    std::vector<Way> ways(4, Way{"full", base});
     ways[1].name = "fovea";
     ways[1].cfg.coarse_to_fine = true;
     ways[1].cfg.pyramid = 1;
     ways[1].cfg.fovea = fovea;
+    ways[3] = ways[1];
+    ways[3].name = "fovea2";
+    ways[3].cfg.pyramid = 2;
+    ways[3].cfg.fovea_at_full_size_only = true;
     ways[2].name = "column";
     ways[2].cfg.coarse_to_fine = true;
     ways[2].cfg.pyramid = 2;

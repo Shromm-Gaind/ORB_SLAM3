@@ -932,7 +932,8 @@ bool StereoMatcher::match_coarse_to_fine(const std::uint8_t* left, const std::ui
         for (int eye = 0; eye < 2; ++eye)
             stereo::doubled(coarser.eyes[eye], coarser.width, width, height, eyes[eye]);
 
-        const StereoWindow window = stereo::fovea_window(below, width, height, part, look_x_, look_y_, i);
+        const StereoWindow window = stereo::fovea_window(below, width, height,
+                                                         i > 0 && cfg_.fovea_at_full_size_only ? 1.0f : part, look_x_, look_y_, i);
         stereo::search_windows(coarser.eyes[0], coarser.width, levels, window, lowest_);
         times_.windows += lap.ms();
         on_device = on_device && device_->sgm_windowed(lefts, rights, width, height, levels, cfg_.census_slack,

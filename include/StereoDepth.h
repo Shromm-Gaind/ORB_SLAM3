@@ -77,6 +77,10 @@ struct StereoConfig {
     // look; the rest keeps the coarser answer. 1 is the whole picture; at
     // 0.5 every size searches as many pixels, a column down the pyramid.
     float fovea = 1.0f;
+    // With coarse_to_fine and more than one halving, only the picture's own
+    // size searches a fovea; the sizes between search the whole of theirs.
+    // What one halving with a fovea covers, from a smaller whole search.
+    bool fovea_at_full_size_only = false;
 };
 
 // A rectangle of a picture, in pixels.

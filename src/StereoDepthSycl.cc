@@ -852,7 +852,8 @@ private:
                     full[y * w + x] = 2.0f * half[lesser(y / 2, hh - 1) * hw + lesser(x / 2, hw - 1)];
                 });
             }
-            const StereoWindow window = stereo::fovea_window(below, w, h, part, look_x, look_y, i);
+            const StereoWindow window = stereo::fovea_window(
+                below, w, h, i > 0 && cfg.fovea_at_full_size_only ? 1.0f : part, look_x, look_y, i);
             const std::size_t inside = static_cast<std::size_t>(window.width) * static_cast<std::size_t>(window.height);
             std::int16_t* lowest = lowest_.of<std::int16_t>(q_, inside);
             float* found[2] = {disparity_[0].of<float>(q_, inside), disparity_[1].of<float>(q_, inside)};

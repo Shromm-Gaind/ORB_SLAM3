@@ -144,6 +144,7 @@ struct DenseConfig {
     bool stereo_coarse_to_fine = false;
     int stereo_pyramid = 1;
     float stereo_fovea = 1.0f;
+    bool stereo_fovea_top_only = false;
     std::string stereo_backend = "cpu"; // "cpu", or "sycl" for the GPU (falls back to the CPU if absent)
     bool stereo_rgb_order = false; // colour pairs are RGB rather than BGR (Camera.RGB)
     // Keyframe images that may wait for the matcher. Beyond this the

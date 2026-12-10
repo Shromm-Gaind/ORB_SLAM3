@@ -232,6 +232,11 @@ DenseMapping.stereo.refine: 1
 DenseMapping.stereo.coarseToFine: 1
 DenseMapping.stereo.pyramid: 1
 DenseMapping.stereo.fovea: 0.5
+# With pyramid 2 or more, 1 keeps the fovea to the picture's own size and has the sizes between
+# search the whole of theirs: what pyramid 1 covers, from a whole search a quarter the size. On
+# the simulator's true disparities it errs as pyramid 1 does, and on an Orin NX takes 66 ms
+# where that takes 80. Not yet driven
+DenseMapping.stereo.foveaTopOnly: 0
 DenseMapping.stereo.backend: "sycl"
 DenseMapping.sensor2.depthSource: "stereo"
 
