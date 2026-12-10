@@ -1220,6 +1220,10 @@ int main(int argc, char** argv)
                            options.viewer);
     slam.SetStereoOdometry(options.stereo_odometry);
     slam.SetMoverMasking(options.stereo_odometry && options.mover_superpixels);
+#if !__has_include(<opencv2/ximgproc.hpp>)
+    if (options.mover_superpixels)
+        std::cerr << "--mover-superpixels does nothing: this OpenCV has no ximgproc (opencv_contrib)\n";
+#endif
     ORB_SLAM3::DenseMapping* dense = slam.GetDenseMapper();
 
     FrameQueue queue(options.every_frame);

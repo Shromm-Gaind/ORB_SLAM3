@@ -37,7 +37,10 @@
 
 #include <opencv2/calib3d.hpp>
 #include <opencv2/imgproc.hpp>
+#if __has_include(<opencv2/ximgproc.hpp>)
 #include <opencv2/ximgproc.hpp>
+#define ORB_SLAM3_SUPERPIXELS
+#endif
 #include <set>
 #include <fstream>
 #include <cstdlib>
@@ -3489,6 +3492,7 @@ bool Tracking::StepFromLastFrame(Sophus::SE3f &Tstep, int &nHeld)
     if(static_cast<int>(vMovers.size())<kLeastMover)
         return true;
 
+#ifdef ORB_SLAM3_SUPERPIXELS
     const int kShrink = 2, kRegion = 12;
     cv::Mat small;
     cv::resize(mImGray, small, cv::Size(), 1.0/kShrink, 1.0/kShrink, cv::INTER_AREA);
@@ -3536,6 +3540,7 @@ bool Tracking::StepFromLastFrame(Sophus::SE3f &Tstep, int &nHeld)
             mCurrentFrame.mvbMoving[i] = true;
             mnMovingPoints++;
         }
+#endif
     return true;
 }
 
