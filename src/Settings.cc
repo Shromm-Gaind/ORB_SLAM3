@@ -435,6 +435,10 @@ namespace ORB_SLAM3 {
             insertKFsWhenLost_ = true;
         }
 
+        keyframeGapStill_ = readParameter<float>(fSettings,"IMU.KeyframeGapStill",found,false);
+        if(!found)
+            keyframeGapStill_ = 0.5f;
+
         readParameter<int>(fSettings,"IMU.fastInit",found,false);
         if(found){
             fastInit_ = readParameter<int>(fSettings,"IMU.fastInit",found,false) != 0;

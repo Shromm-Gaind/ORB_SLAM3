@@ -68,6 +68,10 @@ IMU.NoiseAcc: 4.0e-3
 IMU.GyroWalk: 1.0e-5
 IMU.AccWalk: 2.0e-4
 IMU.Frequency: 200.0
+# Seconds between keyframes while the camera has not moved 5 cm or 3 degrees from the last one. At
+# the usual 0.5 a rig left standing adds two a second, every one of them consulted for each frame
+# after: tracking went from 65 ms a frame to 130 in five minutes stood still.
+IMU.KeyframeGapStill: 3.0
 # Begin the map without waiting for the IMU to feel an acceleration: the vehicle stands still
 # until it has a pose to drive on.
 IMU.fastInit: 1
@@ -85,7 +89,7 @@ System.Viewer: 1
 # 1000)! That parameter does not exist yet, it arrives with the
 # Tracking.cc integration. 2000 is a reasonable extractor budget for
 # 1280x720;
-ORBextractor.nFeatures: 2000
+ORBextractor.nFeatures: 1400   # 2000 left the Orin NX 60 ms a frame of its 67 and a third of the frames late; 1400 is 52 ms
 
 # [ST] ACTIVE and load-bearing. Must be 1.2. This is s_p in §4.5.2, and
 # it sets both the descriptor pyramid and kp.size = 31 * 1.2^l, which

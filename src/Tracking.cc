@@ -678,6 +678,7 @@ void Tracking::newParameterLoader(Settings *settings) {
     //IMU parameters
     Sophus::SE3f Tbc = settings->Tbc();
     mInsertKFsLost = settings->insertKFsWhenLost();
+    mKeyframeGapStill = settings->keyframeGapStill();
     mFastInit = settings->fastInit();
     mImuFreq = settings->imuFrequency();
     mImuPer = 0.001; //1.0 / (double) mImuFreq;     //TODO: ESTO ESTA BIEN?
@@ -3677,7 +3678,14 @@ bool Tracking::NeedNewKeyFrame()
         }
         else if (mSensor==System::IMU_STEREO || mSensor == System::IMU_RGBD)
         {
-            if ((mCurrentFrame.mTimeStamp-mpLastKeyFrame->mTimeStamp)>=0.5)
+            const double sinceLast = mCurrentFrame.mTimeStamp-mpLastKeyFrame->mTimeStamp;
+            bool still = false;
+            if(mKeyframeGapStill>0.5f && sinceLast<mKeyframeGapStill)
+            {
+                const Sophus::SE3f moved = mCurrentFrame.GetPose()*mpLastKeyFrame->GetPoseInverse();
+                still = moved.translation().norm()<0.05f && moved.so3().log().norm()<0.05f;
+            }
+            if (sinceLast>=0.5 && !still)
                 c3 = true;
         }
     }

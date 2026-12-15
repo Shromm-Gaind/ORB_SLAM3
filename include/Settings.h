@@ -95,6 +95,7 @@ namespace ORB_SLAM3 {
         float imuFrequency() {return imuFrequency_;}
         Sophus::SE3f Tbc() {return Tbc_;}
         bool insertKFsWhenLost() {return insertKFsWhenLost_;}
+        float keyframeGapStill() {return keyframeGapStill_;}
         bool fastInit() {return fastInit_;}
 
         float depthMapFactor() {return depthMapFactor_;}
@@ -226,6 +227,7 @@ namespace ORB_SLAM3 {
         float imuFrequency_;
         Sophus::SE3f Tbc_;
         bool insertKFsWhenLost_;
+        float keyframeGapStill_ = 0.5f;
         bool fastInit_ = false;
 
         /*

@@ -337,6 +337,8 @@ protected:
     float mImuFreq;
     double mImuPer;
     bool mInsertKFsLost;
+    /// Seconds between the keyframes time alone asks for while the camera has not moved from the last one (0.5: as when it moves)
+    float mKeyframeGapStill = 0.5f;
 
     //New KeyFrame rules (according to fps)
     int mMinFrames;

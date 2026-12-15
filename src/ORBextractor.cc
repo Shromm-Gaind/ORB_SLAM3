@@ -67,6 +67,7 @@
 #include <algorithm>   
 
 #include "ORBextractor.h"
+#include "FastCorners.h"
 #include "Verbose.h"
 
 
@@ -881,9 +882,13 @@ namespace ORB_SLAM3
             // The rows of cells in bands side by side, the larger levels in more of them
             const int nBands = std::max(1, std::min(nRows, level==0 ? 4 : (level<=2 ? 2 : 1)));
             vector<vector<cv::KeyPoint> > vBandKeys(nBands);
+            cv::Mat mScores(mvImagePyramid[level].rows, mvImagePyramid[level].cols, CV_8UC1);
             EachLevel(nBands, [&](int band)
             {
-                for(int i=band*nRows/nBands; i<(band+1)*nRows/nBands; i++)
+                const int firstRow = band*nRows/nBands, endRow = (band+1)*nRows/nBands;
+                FastScores(mvImagePyramid[level], mScores, minBorderX+3, std::min(minBorderY+firstRow*hCell+3, maxBorderY-3),
+                           maxBorderX-3, std::min(minBorderY+endRow*hCell+3, maxBorderY-3), iniThFAST);
+                for(int i=firstRow; i<endRow; i++)
                 {
                     const float iniY =minBorderY+i*hCell;
                     float maxY = iniY+hCell+6;
@@ -903,41 +908,10 @@ namespace ORB_SLAM3
                             maxX = maxBorderX;
 
                         vector<cv::KeyPoint> vKeysCell;
-
-                        FAST(mvImagePyramid[level].rowRange(iniY,maxY).colRange(iniX,maxX),
-                             vKeysCell,iniThFAST,true);
-
-                        /*if(bRight && j <= 13){
-                            FAST(mvImagePyramid[level].rowRange(iniY,maxY).colRange(iniX,maxX),
-                                 vKeysCell,10,true);
-                        }
-                        else if(!bRight && j >= 16){
-                            FAST(mvImagePyramid[level].rowRange(iniY,maxY).colRange(iniX,maxX),
-                                 vKeysCell,10,true);
-                        }
-                        else{
-                            FAST(mvImagePyramid[level].rowRange(iniY,maxY).colRange(iniX,maxX),
-                                 vKeysCell,iniThFAST,true);
-                        }*/
-
-
+                        FastCorners(mScores, iniX, iniY, maxX, maxY, iniThFAST, vKeysCell);
                         if(vKeysCell.empty())
-                        {
                             FAST(mvImagePyramid[level].rowRange(iniY,maxY).colRange(iniX,maxX),
                                  vKeysCell,minThFAST,true);
-                            /*if(bRight && j <= 13){
-                                FAST(mvImagePyramid[level].rowRange(iniY,maxY).colRange(iniX,maxX),
-                                     vKeysCell,5,true);
-                            }
-                            else if(!bRight && j >= 16){
-                                FAST(mvImagePyramid[level].rowRange(iniY,maxY).colRange(iniX,maxX),
-                                     vKeysCell,5,true);
-                            }
-                            else{
-                                FAST(mvImagePyramid[level].rowRange(iniY,maxY).colRange(iniX,maxX),
-                                     vKeysCell,minThFAST,true);
-                            }*/
-                        }
 
                         if(!vKeysCell.empty())
                         {
@@ -1356,7 +1330,7 @@ namespace ORB_SLAM3
             if(keypoints.empty())
                 return;
             Mat workingMat = mvImagePyramid[level].clone();
-            GaussianBlur(workingMat, workingMat, Size(7, 7), 2, 2, BORDER_REFLECT_101);
+            GaussianBlur7(workingMat, workingMat);
             vLevelDescriptors[level] = cv::Mat((int)keypoints.size(), 32, CV_8U);
             computeDescriptors(workingMat, keypoints, vLevelDescriptors[level], pattern);
         });
