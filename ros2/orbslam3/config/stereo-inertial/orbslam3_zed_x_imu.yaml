@@ -157,7 +157,7 @@ DenseMapping.decimation: 4            # keep 1 depth pixel per NxN block (960x60
 DenseMapping.minDepth: 0.2            # m
 DenseMapping.maxDepth: 16.0            # m
 DenseMapping.voxelSize: 0.05          # m
-DenseMapping.minVoxelPoints: 1        # raise to 2-3 on noisy real depth
+DenseMapping.minVoxelPoints: 2        # a point alone in a voxel is not kept: real depth leaves strays beyond 4 m, and one is enough to stand over the ground
 DenseMapping.reintegrateTrans: 0.02   # m; re-integrate a keyframe whose pose moved more than this
 DenseMapping.reintegrateRotDeg: 0.25  # deg; ... or rotated more than this
 DenseMapping.depthBufferFrames: 32    # recent depth frames kept for keyframe matching
@@ -180,7 +180,7 @@ DenseMapping.occSurfaceMargin: 1.0    # voxels: a free ray stops this clear of t
 DenseMapping.occDisparityMargin: 0.5  # px of disparity: ... and this far short in depth, z^2/fb each (0 = off)
 DenseMapping.occTooNearHits: 3        # a depth pixel is dropped when its ray meets a voxel this many scans have hit nearer than minDepth and a voxel: the matcher gives no depth that near, only a wrong longer one (0 = off)
 DenseMapping.occSavePath: "occupied_voxels.ply"   # written at shutdown; "" = do not save
-DenseMapping.settle: 1                 # a scan goes in raised or lowered to lie on the ground the map holds: a pose a hand low otherwise lays a second ground under the first, and the first is then an obstacle (needs z up: done once the IMU's map has had its second inertial adjustment)
+DenseMapping.settle: 0                 # off on the rig: on its recordings a scan was now and then moved half a metre and laid a second ground; 1 raises or lowers a scan to lie on the ground the map holds
 DenseMapping.settleReach: 0.5         # m; how far up or down the map's ground is looked for
 DenseMapping.settleLeast: 0.05        # m; less than this apart is left
 
@@ -202,20 +202,22 @@ DenseMapping.sensor2.baseline: 0.0498416
 DenseMapping.sensor2.minDepth: 0.2
 DenseMapping.sensor2.maxDepth: 5.5
 DenseMapping.sensor2.syncTolerance: 0.035   # s; half a frame at 15 Hz
-# Pose of stereo_near's left optical frame in stereo_far's left optical frame
-# ( = inv(IMU.T_b_c1 of the far file) * IMU.T_b_c1 of the near file ).
+# Pose of stereo_near's left optical frame in stereo_far's left optical frame, as measured on the
+# rig from its recordings of 2026-12-14: points the far pair triangulates, found again in the near
+# pair's left picture. The near pair looks 21.2 deg below the far pair and 1.4 deg to its side;
+# it has to be measured again whenever either camera is moved on its bracket.
 DenseMapping.sensor2.T_c1_s: !!opencv-matrix
   rows: 4
   cols: 4
   dt: f
-  data: [1.0, 0.0, 0.0, 0.035,
-         0.0, 0.9396926, 0.3420201, 0.07,
-         0.0, -0.3420201, 0.9396926, 0.0,
+  data: [0.999615, -0.004338, -0.027391, 0.038,
+         0.013940, 0.932438, 0.361061, 0.071,
+         0.023974, -0.361304, 0.932140, -0.004,
          0.0, 0.0, 0.0, 1.0]
 
 DenseMapping.sensor1.depthSource: "stereo"
 DenseMapping.stereo.paths: 8
-DenseMapping.stereo.censusSlack: 0
+DenseMapping.stereo.censusSlack: 3
 DenseMapping.stereo.refine: 1
 # Coarse to fine: the whole range searched on the picture halved `pyramid` times, then 32
 # disparities about that answer at each larger size. fovea is the part of each side of what the
@@ -234,6 +236,15 @@ DenseMapping.stereo.fovea: 0.5
 # the simulator's true disparities it errs as pyramid 1 does, and on an Orin NX takes 66 ms
 # where that takes 80. Not yet driven
 DenseMapping.stereo.foveaTopOnly: 0
+# Smooth both pictures before they are matched, keeping their edges (total variation with an L1
+# data term): 0 not at all, a number above 0 that much (about 1.5 for a camera's grain at high
+# gain, 0.2 for a dark night's). Below 0 the grain is measured in each match's fovea and a clean
+# picture is left alone: -1 then smooths by as much as the grain calls for, any other -s by s.
+# On true disparities with grain of 16 grey levels added, -1 finds depth for 90 % of the picture
+# where the matcher alone finds it for 73 %. On a ZED X's pictures by torchlight 0.2 finds it for
+# 58 % where the matcher alone finds it for 40 %, with nothing to say how much of that is right;
+# on the simulator's fine textures that much smoothing makes a fifth of the depths wrong.
+DenseMapping.stereo.denoise: -0.2
 DenseMapping.stereo.backend: "sycl"
 DenseMapping.sensor2.depthSource: "stereo"
 

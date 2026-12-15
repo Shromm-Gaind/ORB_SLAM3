@@ -61,6 +61,7 @@ constexpr int kUniquenessPercent = 10, kAgreementPx = 1, kSearchedAtLeast = 3;
 constexpr int kNoMatch = -1;
 constexpr float kTau = 0.25f, kLambda = 0.15f, kTheta = 0.3f, kCubic = -0.75f;
 constexpr int kWarps = 2, kMedians = 2, kSteps = 10;
+constexpr float kDenoiseStep = 0.35355338f;
 constexpr int kMedianReach = 2, kMedianWindow = 25;
 // The flow's dual, which stays within one either way, is kept in 16 bits: a third fewer bytes a step.
 constexpr float kDualSteps = 32767.0f, kDualStep = 1.0f / kDualSteps;
@@ -88,6 +89,7 @@ struct Lines {
 
 inline int lesser(int a, int b) { return a < b ? a : b; }
 inline int greater(int a, int b) { return a > b ? a : b; }
+inline int denoise_steps(float lambda) { return lesser(greater(static_cast<int>(std::lround(18.0f / lambda)), 12), 160); }
 
 // A row's value at `at` by the cubic through its four pixels about it, the
 // row's ends standing for what lies past them.
@@ -215,6 +217,8 @@ public:
         for (auto& size : eyes_)
             for (Room& room : size)
                 if (room.at) sycl::free(room.at, q_);
+        for (Room& room : smooth_)
+            if (room.at) sycl::free(room.at, q_);
         for (Room* room : {&masks_, &whole_, &half_lowest_, &parent_, &count_})
             if (room->at) sycl::free(room->at, q_);
         Room* rooms[] = {&grey_[0], &grey_[1], &census_[0], &census_[1], &total_, &winner_, &right_best_,
@@ -264,6 +268,25 @@ public:
             return Match(left, right, width, height, levels, cfg, halvings, look_x, look_y, fovea, disparity);
         } catch (const std::exception& e) {
             Complain("match", e.what());
+            return false;
+        }
+    }
+
+    bool denoise(std::uint8_t* picture, int width, int height, float lambda) override {
+        if (width <= 0 || height <= 0 || !(lambda > 0.0f)) return false;
+        try {
+            const std::size_t pixels = static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
+            std::uint8_t* grey = grey_[0].of<std::uint8_t>(q_, pixels);
+            if (!grey) return false;
+            Began();
+            q_.memcpy(grey, picture, pixels);
+            if (!Denoise(grey, width, height, lambda)) return false;
+            q_.memcpy(picture, grey, pixels);
+            q_.wait_and_throw();
+            Lap("denoise");
+            return true;
+        } catch (const std::exception& e) {
+            Complain("denoise", e.what());
             return false;
         }
     }
@@ -821,6 +844,10 @@ private:
         Began();
         q_.memcpy(grey[0][0], left, pixels);
         q_.memcpy(grey[0][1], right, pixels);
+        if (cfg.denoise > 0.0f) {
+            if (!Denoise(grey[0][0], width, height, cfg.denoise) || !Denoise(grey[0][1], width, height, cfg.denoise)) return false;
+            Lap("denoise");
+        }
         for (int i = 1; i <= halvings; ++i)
             for (int eye = 0; eye < 2; ++eye) {
                 const std::uint8_t* from = grey[i - 1][eye];
@@ -915,6 +942,67 @@ private:
         q_.memcpy(out, agreed, pixels * sizeof(float));
         q_.wait_and_throw();
         Lap("agreed");
+        return true;
+    }
+
+    // A picture on the device smoothed in place, its edges kept: Chambolle and Pock's steps on
+    // total variation with an L1 data term, the dual's step and the picture's in one pass.
+    bool Denoise(std::uint8_t* grey, int width, int height, float lambda) {
+        const std::size_t pixels = static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
+        float* rooms[8];
+        for (int i = 0; i < 8; ++i)
+            if (!(rooms[i] = smooth_[i].of<float>(q_, pixels))) return false;
+        float *u = rooms[0], *ahead = rooms[1], *across = rooms[2], *down = rooms[3];
+        float *u_next = rooms[4], *ahead_next = rooms[5], *across_next = rooms[6], *down_next = rooms[7];
+        const sycl::range<2> picture(static_cast<std::size_t>(height), static_cast<std::size_t>(width));
+        {
+            float* a = u;
+            float* b = ahead;
+            q_.parallel_for(sycl::range<1>(pixels), [=](sycl::id<1> i) { a[i[0]] = b[i[0]] = static_cast<float>(grey[i[0]]); });
+        }
+        q_.memset(across, 0, pixels * sizeof(float));
+        q_.memset(down, 0, pixels * sizeof(float));
+        const float pull = kDenoiseStep * lambda;
+        for (int step = 0, steps = denoise_steps(lambda); step < steps; ++step) {
+            const float* uu = u;
+            const float* ah = ahead;
+            const float* ac = across;
+            const float* dn = down;
+            float* u_out = u_next;
+            float* ah_out = ahead_next;
+            float* ac_out = across_next;
+            float* dn_out = down_next;
+            q_.parallel_for(picture, [=](sycl::id<2> id) {
+                const int y = static_cast<int>(id[0]), x = static_cast<int>(id[1]);
+                const int at = y * width + x;
+                const auto dual = [=](int q, int qx, int qy, float& px, float& py) {
+                    const float gx = qx + 1 < width ? ah[q + 1] - ah[q] : 0.0f;
+                    const float gy = qy + 1 < height ? ah[q + width] - ah[q] : 0.0f;
+                    const float ax = ac[q] + kDenoiseStep * gx, ay = dn[q] + kDenoiseStep * gy;
+                    const float norm = sycl::fmax(1.0f, sycl::sqrt(ax * ax + ay * ay));
+                    px = ax / norm;
+                    py = ay / norm;
+                };
+                float px, py, left_x = 0.0f, up_y = 0.0f, unused;
+                dual(at, x, y, px, py);
+                if (x > 0) dual(at - 1, x - 1, y, left_x, unused);
+                if (y > 0) dual(at - width, x, y - 1, unused, up_y);
+                const float v = uu[at] + kDenoiseStep * (px - left_x + py - up_y), given = static_cast<float>(grey[at]);
+                const float next = v - given > pull ? v - pull : (v - given < -pull ? v + pull : given);
+                u_out[at] = next;
+                ah_out[at] = 2.0f * next - uu[at];
+                ac_out[at] = px;
+                dn_out[at] = py;
+            });
+            std::swap(u, u_next);
+            std::swap(ahead, ahead_next);
+            std::swap(across, across_next);
+            std::swap(down, down_next);
+        }
+        const float* done = u;
+        q_.parallel_for(sycl::range<1>(pixels), [=](sycl::id<1> i) {
+            grey[i[0]] = static_cast<std::uint8_t>(sycl::fmin(sycl::fmax(sycl::rint(done[i[0]]), 0.0f), 255.0f));
+        });
         return true;
     }
 
@@ -1036,6 +1124,7 @@ private:
     std::string name_;
     bool complained_ = false, warps_ = false, profiled_ = false, staged_ = false;
     int tile_ = 0;
+    Room smooth_[8];
     Room pyramid_[kMostHalvings][2], eyes_[kMostHalvings + 1][2], masks_, whole_, half_lowest_, parent_, count_;
     struct Spent {
         double ms = 0;

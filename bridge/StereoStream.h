@@ -107,6 +107,13 @@ struct ImuSample {
     std::array<float, 3> accel{};
 };
 
+// A pair's depth as its source made it, sent before the pair it is of: the pair's header under
+// "VSTD" with one picture of 16-bit millimetres (0 for none), its bytes at 116.
+inline bool IsDepth(const std::uint8_t* b)
+{
+    return std::memcmp(b, "VSTD", 4) == 0 && Read<std::uint16_t>(b, 4) == kVersion;
+}
+
 inline bool IsImu(const std::uint8_t* b)
 {
     return std::memcmp(b, "VSTI", 4) == 0 && Read<std::uint16_t>(b, 4) == kVersion;

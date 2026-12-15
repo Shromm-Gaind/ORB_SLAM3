@@ -51,6 +51,10 @@ constexpr float kSpeckStepPx = 1.0f;
 // ---- TV-L1 along the row (tvl1.rs) ----
 constexpr float kTau = 0.25f, kLambda = 0.15f, kTheta = 0.3f;
 constexpr int kWarps = 2, kMedians = 2, kSteps = 10;
+constexpr float kDenoiseStep = 0.35355338f;
+
+// The steps a smoothing of `lambda` is given: the more it is to take out, the more it needs.
+inline int denoise_steps(float lambda) { return std::min(std::max(static_cast<int>(std::lround(18.0f / lambda)), 12), 160); }
 constexpr int kMedianReach = 2, kMedianWindow = 25;
 constexpr float kCubic = -0.75f;
 constexpr float kFlowAgreementPx = 1.0f;
@@ -278,6 +282,41 @@ public:
                 if (back >= 0 && std::abs(back - k) <= kAgreementPx)
                     disparity = static_cast<float>(k);
             }
+        return true;
+    }
+
+    bool denoise(std::uint8_t* picture, int width, int height, float lambda) override
+    {
+        if (width < 1 || height < 1 || !(lambda > 0.0f))
+            return false;
+        const std::size_t pixels = static_cast<std::size_t>(width) * height;
+        std::vector<float> u(picture, picture + pixels), ahead(u), across(pixels, 0.0f), down(pixels, 0.0f);
+        for (int step = 0, steps = denoise_steps(lambda); step < steps; ++step)
+        {
+            for (int y = 0; y < height; ++y)
+                for (int x = 0; x < width; ++x)
+                {
+                    const std::size_t at = static_cast<std::size_t>(y) * width + x;
+                    const float gx = x + 1 < width ? ahead[at + 1] - ahead[at] : 0.0f;
+                    const float gy = y + 1 < height ? ahead[at + width] - ahead[at] : 0.0f;
+                    const float ax = across[at] + kDenoiseStep * gx, ay = down[at] + kDenoiseStep * gy;
+                    const float norm = std::max(1.0f, std::sqrt(ax * ax + ay * ay));
+                    across[at] = ax / norm;
+                    down[at] = ay / norm;
+                }
+            for (int y = 0; y < height; ++y)
+                for (int x = 0; x < width; ++x)
+                {
+                    const std::size_t at = static_cast<std::size_t>(y) * width + x;
+                    const float divergence = across[at] - (x > 0 ? across[at - 1] : 0.0f) + down[at] - (y > 0 ? down[at - width] : 0.0f);
+                    const float v = u[at] + kDenoiseStep * divergence, given = static_cast<float>(picture[at]), pull = kDenoiseStep * lambda;
+                    const float next = v - given > pull ? v - pull : (v - given < -pull ? v + pull : given);
+                    ahead[at] = 2.0f * next - u[at];
+                    u[at] = next;
+                }
+        }
+        for (std::size_t at = 0; at < pixels; ++at)
+            picture[at] = static_cast<std::uint8_t>(std::min(std::max(std::lround(u[at]), 0l), 255l));
         return true;
     }
 
@@ -739,6 +778,58 @@ void search_windows(const std::vector<float>& half_disparity, int half_width, in
     }
 }
 
+float grain(const std::uint8_t* left, const std::uint8_t* right, int width, int height, const std::vector<float>& disparity,
+            const StereoWindow& window, float* shared)
+{
+    constexpr int kEvery = 2, kReach = 2, kLeast = 500;
+    constexpr float kWeights[5] = {1.0f / 16, 4.0f / 16, 6.0f / 16, 4.0f / 16, 1.0f / 16};
+    constexpr float kKept = 0.794f;
+    const auto fine = [&](const std::uint8_t* picture, int x, int y) {
+        float blurred = 0.0f;
+        for (int dy = -kReach; dy <= kReach; ++dy)
+        {
+            const std::uint8_t* row = picture + static_cast<std::size_t>(std::min(std::max(y + dy, 0), height - 1)) * width;
+            float across = 0.0f;
+            for (int dx = -kReach; dx <= kReach; ++dx)
+                across += kWeights[dx + kReach] * static_cast<float>(row[std::min(std::max(x + dx, 0), width - 1)]);
+            blurred += kWeights[dy + kReach] * across;
+        }
+        return static_cast<float>(picture[static_cast<std::size_t>(y) * width + x]) - blurred;
+    };
+    double apart = 0.0, together = 0.0;
+    int counted = 0;
+    for (int y = std::max(window.y, 0); y < std::min(window.y + window.height, height); y += kEvery)
+        for (int x = std::max(window.x, 0); x < std::min(window.x + window.width, width); x += kEvery)
+        {
+            const float d = disparity[static_cast<std::size_t>(y) * width + x];
+            const float at = static_cast<float>(x) - d;
+            if (!std::isfinite(d) || at < 0.0f || at > static_cast<float>(width - 2))
+                continue;
+            const int from = static_cast<int>(at);
+            const float part = at - static_cast<float>(from);
+            const float theirs = (1.0f - part) * fine(right, from, y) + part * fine(right, from + 1, y);
+            const float ours = fine(left, x, y), differs = ours - theirs;
+            apart += static_cast<double>(differs) * differs;
+            together += static_cast<double>(ours) * theirs;
+            ++counted;
+        }
+    if (shared)
+        *shared = counted < kLeast ? 0.0f : static_cast<float>(std::sqrt(std::max(together, 0.0) / counted / kKept));
+    if (counted < kLeast)
+        return 0.0f;
+    return static_cast<float>(std::sqrt(0.5 * apart / counted / kKept));
+}
+
+float denoise_for(float grain, float shared)
+{
+    constexpr float kNone = 3.0f, kPer = 9.0f, kGentlest = 2.5f, kGentle = 0.45f, kStrongest = 0.15f;
+    if (grain < kNone)
+        return 0.0f;
+    const float gentle = std::min(std::max(kPer / grain, kGentle), kGentlest);
+    const float kept = std::min(shared / grain, 1.0f);
+    return std::max(kStrongest, kStrongest + kept * (gentle - kStrongest));
+}
+
 void drop_specks(int width, std::vector<float>& disparity)
 {
     const std::size_t pixels = disparity.size(), w = static_cast<std::size_t>(width);
@@ -962,17 +1053,47 @@ const std::vector<float>& StereoMatcher::disparity(const std::uint8_t* left, con
 
     last_backend_ = "cpu";
     times_ = StereoTimes{};
+    const std::uint8_t* given[2] = {left, right};
+    StereoConfig now = cfg_;
+    now.denoise = cfg_.denoise >= 0.0f ? cfg_.denoise
+                  : cfg_.denoise == -1.0f ? stereo::denoise_for(grain_, shared_)
+                  : stereo::denoise_for(grain_, shared_) > 0.0f ? -cfg_.denoise : 0.0f;
+    denoised_ = now.denoise;
+    const auto measured = [this, &given] {
+        if (cfg_.denoise >= 0.0f)
+            return;
+        const StereoWindow middle{width_ / 4, height_ / 4, width_ / 2, height_ / 2};
+        float fine = 0.0f;
+        const float seen = stereo::grain(given[0], given[1], width_, height_, disparity_, window_.width < width_ ? window_ : middle, &fine);
+        if (seen > 0.0f)
+        {
+            shared_ = grain_ > 0.0f ? 0.7f * shared_ + 0.3f * fine : fine;
+            grain_ = grain_ > 0.0f ? 0.7f * grain_ + 0.3f * seen : seen;
+        }
+    };
     {
         Lap whole;
         const int halvings = halvings_wanted();
-        if (device_ && device_->match(left, right, width_, height_, levels_, cfg_, halvings, look_x_, look_y_, window_,
+        if (device_ && device_->match(left, right, width_, height_, levels_, now, halvings, look_x_, look_y_, window_,
                                       disparity_.data()))
         {
             sizes_.resize(static_cast<std::size_t>(halvings));
             last_backend_ = device_->name();
+            measured();
             times_.device = whole.ms();
             return disparity_;
         }
+    }
+    if (now.denoise > 0.0f)
+    {
+        for (int eye = 0; eye < 2; ++eye)
+        {
+            smoothed_[eye].assign(given[eye], given[eye] + pixels);
+            if (!(device_ && device_->denoise(smoothed_[eye].data(), width_, height_, now.denoise)))
+                cpu_->denoise(smoothed_[eye].data(), width_, height_, now.denoise);
+        }
+        left = smoothed_[0].data();
+        right = smoothed_[1].data();
     }
     if (!cfg_.coarse_to_fine)
         sizes_.clear();
@@ -984,6 +1105,7 @@ const std::vector<float>& StereoMatcher::disparity(const std::uint8_t* left, con
         stereo::drop_specks(width_, eyes_[0]);
         times_.specks = lap.ms();
         disparity_ = eyes_[0];
+        measured();
         return disparity_;
     }
 
@@ -1005,6 +1127,7 @@ const std::vector<float>& StereoMatcher::disparity(const std::uint8_t* left, con
     times_.flow = lap.ms();
     stereo::flows_agreed(width_, flows_[0], flows_[1], disparity_);
     times_.agreed = lap.ms();
+    measured();
     return disparity_;
 }
 

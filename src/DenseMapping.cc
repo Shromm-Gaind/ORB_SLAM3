@@ -236,6 +236,7 @@ bool DenseMapping::LoadConfig(const std::string& strSettingsFile, dense_mapping:
         int foveaTopOnly = cfg.stereo_fovea_top_only ? 1 : 0;
         readOptional(fs, "DenseMapping.stereo.foveaTopOnly", foveaTopOnly);
         cfg.stereo_fovea_top_only = foveaTopOnly != 0;
+        readOptional(fs, "DenseMapping.stereo.denoise", cfg.stereo_denoise);
         readOptional(fs, "DenseMapping.stereo.backlog", cfg.stereo_backlog);
         {
             cv::FileNode node = fs["DenseMapping.stereo.backend"];
@@ -374,8 +375,6 @@ void DenseMapping::PushDepth(const cv::Mat& depth, double timestamp, int sensor)
     if (depth.empty() || sensor < 0 || sensor >= GetNumSensors())
         return;
     const Sensor& s = mvSensors[static_cast<std::size_t>(sensor)];
-    if (s.stereo_source)
-        return; // this sensor's depth is matched here; a depth image for it is not wanted
 
     TimedDepth td;
     td.t = timestamp;
@@ -413,6 +412,12 @@ void DenseMapping::PushStereo(const cv::Mat& left, const cv::Mat& right, double 
 {
     if (!UsesStereo(sensor) || left.empty() || right.empty())
         return;
+    {
+        std::lock_guard<std::mutex> lock(mMutexDepth);
+        for (const TimedDepth& had : mvStreams[static_cast<std::size_t>(sensor)].buffer)
+            if (std::abs(had.t - timestamp) < 1e-6 && had.pair.left.empty())
+                return;
+    }
     const cv::Mat* images[2] = {&left, &right};
     TimedDepth td;
     td.t = timestamp;
@@ -474,6 +479,7 @@ void DenseMapping::MatchStereo(Pending& p)
         cfg.pyramid = mCfg.stereo_pyramid;
         cfg.fovea = mCfg.stereo_fovea;
         cfg.fovea_at_full_size_only = mCfg.stereo_fovea_top_only;
+        cfg.denoise = mCfg.stereo_denoise;
         std::unique_ptr<dense_mapping::StereoBackend> device;
         if (mCfg.stereo_backend == "sycl")
         {

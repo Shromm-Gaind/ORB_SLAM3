@@ -230,3 +230,27 @@ TEST(StereoDepthSycl, AWindowOutsideThePictureIsDeclined)
     EXPECT_FALSE(gpu->sgm_windowed(p.left.data(), p.right.data(), 96, 40, 9, 0, false, StereoWindow{0, 0, 96, 40},
                                    lowest.data(), l.data(), r.data()));
 }
+
+TEST(StereoDepthSycl, SmoothingGivesTheCpusPictureToAGreyLevel)
+{
+    auto gpu = make_sycl_stereo_backend();
+    if (!gpu)
+        GTEST_SKIP() << "no GPU";
+    auto cpu = make_cpu_stereo_backend();
+    const int width = 120, height = 72;
+    std::vector<std::uint8_t> a(static_cast<std::size_t>(width) * height);
+    unsigned seed = 3u;
+    for (int y = 0; y < height; ++y)
+        for (int x = 0; x < width; ++x)
+        {
+            seed = seed * 1664525u + 1013904223u;
+            a[static_cast<std::size_t>(y) * width + x] = static_cast<std::uint8_t>(((x / 11 + y / 9) % 2 ? 170 : 70) + static_cast<int>((seed >> 16) % 31) - 15);
+        }
+    std::vector<std::uint8_t> b = a;
+    ASSERT_TRUE(cpu->denoise(a.data(), width, height, 0.7f));
+    ASSERT_TRUE(gpu->denoise(b.data(), width, height, 0.7f));
+    int most = 0;
+    for (std::size_t at = 0; at < a.size(); ++at)
+        most = std::max(most, std::abs(static_cast<int>(a[at]) - static_cast<int>(b[at])));
+    EXPECT_LE(most, 1);
+}

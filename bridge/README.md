@@ -184,6 +184,14 @@ focal length, principal point and focal length times baseline, and the left eye'
 A picture goes as several datagrams of at most 60 kB. The receiver puts the picture in the map by
 the pose of its time; `slam-node run --movers` follows what moves in it.
 
+## In: a pair's own depth
+
+A source that makes depth itself (a camera's SDK) sends it before the pair it is of: the pair's
+128-byte header under `VSTD`, with 1 at 36 and at 38, and at 116 the bytes of one picture of
+16-bit millimetres, 0 where there is none. The bridge gives it to the dense map in place of
+matching that pair, and to the watch on what moves in place of its own matcher; a pair without
+one is matched as before, so a source may turn it on and off as it runs.
+
 ## Out: the preview
 
 With `--preview-hz` the tracked eye's picture goes to where the poses go at half size, its keypoints

@@ -237,6 +237,15 @@ DenseMapping.stereo.fovea: 0.5
 # the simulator's true disparities it errs as pyramid 1 does, and on an Orin NX takes 66 ms
 # where that takes 80. Not yet driven
 DenseMapping.stereo.foveaTopOnly: 0
+# Smooth both pictures before they are matched, keeping their edges (total variation with an L1
+# data term): 0 not at all, a number above 0 that much (about 1.5 for a camera's grain at high
+# gain, 0.2 for a dark night's). Below 0 the grain is measured in each match's fovea and a clean
+# picture is left alone: -1 then smooths by as much as the grain calls for, any other -s by s.
+# On true disparities with grain of 16 grey levels added, -1 finds depth for 90 % of the picture
+# where the matcher alone finds it for 73 %. On a ZED X's pictures by torchlight 0.2 finds it for
+# 58 % where the matcher alone finds it for 40 %, with nothing to say how much of that is right;
+# on the simulator's fine textures that much smoothing makes a fifth of the depths wrong.
+DenseMapping.stereo.denoise: 0.0
 DenseMapping.stereo.backend: "sycl"
 DenseMapping.sensor2.depthSource: "stereo"
 

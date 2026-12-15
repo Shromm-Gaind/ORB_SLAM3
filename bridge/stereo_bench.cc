@@ -9,7 +9,8 @@
 // at most that many (40), backend=sycl|cpu where it is matched (sycl, the CPU where there is no
 // GPU), fovea=<part> the part of each side searched at full size (0.5), min-depth and max-depth
 // the range in metres (0.2, 8), census-slack the census's slack (3, a rendered picture's; 0 for a
-// camera's), paths=5|8 and refine=0|1 the matcher's (8, 1).
+// camera's), paths=5|8 and refine=0|1 the matcher's (8, 1), denoise=<lambda> the pictures smoothed
+// before they are matched (0, not; -1, by the grain measured in them; StereoConfig::denoise).
 //
 // A line of JSON a way: the milliseconds a match (the first, which builds the kernels, left out),
 // the share of the picture with a disparity, and the share of the pixels both it and `full` have
@@ -53,8 +54,14 @@ std::vector<Pair> ReadPairs(const std::string& path, const std::string& name, in
             continue;
         }
         bridge::PairHeader h;
-        if (!in.read(reinterpret_cast<char*>(header.data() + bridge::kPrefixBytes), bridge::kHeaderBytes - bridge::kPrefixBytes) ||
-            !bridge::ParseHeader(header.data(), h))
+        if (!in.read(reinterpret_cast<char*>(header.data() + bridge::kPrefixBytes), bridge::kHeaderBytes - bridge::kPrefixBytes))
+            break;
+        if (bridge::IsDepth(header.data()))
+        {
+            in.seekg(static_cast<std::streamoff>(bridge::Read<std::uint32_t>(header.data(), 116)), std::ios::cur);
+            continue;
+        }
+        if (!bridge::ParseHeader(header.data(), h))
             break;
         if (h.name != name || seen++ % every != 0)
         {
@@ -98,7 +105,7 @@ int main(int argc, char** argv)
     }
     std::string pair = "stereo_far", backend = "sycl";
     int every = 10, frames = 40, slack = 3, paths = 8;
-    float fovea = 0.5f, nearest = 0.2f, farthest = 8.0f;
+    float fovea = 0.5f, nearest = 0.2f, farthest = 8.0f, denoise = 0.0f;
     bool refine = true;
     for (int i = 2; i < argc; ++i)
     {
@@ -113,6 +120,7 @@ int main(int argc, char** argv)
         else if (name == "min-depth") nearest = std::strtof(value.c_str(), nullptr);
         else if (name == "max-depth") farthest = std::strtof(value.c_str(), nullptr);
         else if (name == "census-slack") slack = std::atoi(value.c_str());
+        else if (name == "denoise") denoise = std::strtof(value.c_str(), nullptr);
         else if (name == "paths") paths = std::atoi(value.c_str());
         else if (name == "refine") refine = std::atoi(value.c_str()) != 0;
         else
@@ -131,6 +139,7 @@ int main(int argc, char** argv)
     base.eight_paths = paths == 8;
     base.census_slack = slack;
     base.refine = refine;
+    base.denoise = denoise;
     std::vector<Way> ways(4, Way{"full", base});
     ways[1].name = "fovea";
     ways[1].cfg.coarse_to_fine = true;
@@ -206,6 +215,7 @@ int main(int argc, char** argv)
                   << ", \"frames\": " << pairs.size() << ", \"ms_mean\": " << mean << ", \"ms_median\": " << Quantile(ms, 0.5)
                   << ", \"ms_p95\": " << Quantile(ms, 0.95) << ", \"valid\": " << valid / pixels << ", \"agrees\": "
                   << (both > 0 ? agreed / both : 0.0) << ", \"agrees_in_fovea\": " << (both_fovea > 0 ? agreed_fovea / both_fovea : 0.0)
+                  << ", \"grain\": " << matcher.grain() << ", \"denoise\": " << matcher.denoised()
                   << ", \"stages_ms\": {\"pyramid\": " << spent.pyramid / n << ", \"coarse\": " << spent.coarse / n << ", \"windows\": "
                   << spent.windows / n << ", \"windowed\": " << spent.windowed / n << ", \"specks\": " << spent.specks / n
                   << ", \"flow_starts\": " << spent.flow_starts / n << ", \"flow\": " << spent.flow / n << ", \"agreed\": "

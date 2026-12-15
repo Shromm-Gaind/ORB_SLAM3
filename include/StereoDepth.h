@@ -81,6 +81,17 @@ struct StereoConfig {
     // size searches a fovea; the sizes between search the whole of theirs.
     // What one halving with a fovea covers, from a smaller whole search.
     bool fovea_at_full_size_only = false;
+    // Smooth both pictures before they are matched, keeping their edges:
+    // total variation with an L1 data term, which takes out what is smaller
+    // than about 1/denoise pixels across whatever its contrast, a sensor's
+    // grain first. 0 leaves the pictures as they come; about 1.5 takes the
+    // grain of a camera at high gain; below 1 fine texture goes too, and
+    // about 0.2 leaves a night picture's shapes alone. Below 0 it is set
+    // from the pictures themselves: the grain is measured in the fovea of
+    // each match (stereo::grain) and the next is left alone where there is
+    // none; where there is, -1 smooths by as much as the grain calls for,
+    // and any other -s by s.
+    float denoise = 0.0f;
 };
 
 // A rectangle of a picture, in pixels.
@@ -125,6 +136,10 @@ public:
     {
         return false;
     }
+
+    // Smooth a picture in place, keeping its edges (StereoConfig::denoise).
+    // Returns false if it could not be done.
+    virtual bool denoise(std::uint8_t* picture, int width, int height, float lambda) { return false; }
 
     // Refine in place the flow along the row from image `from` to image
     // `to` (pixels; negative is leftwards). Returns false if it could not.
@@ -179,6 +194,20 @@ void doubled(const std::vector<float>& half, int half_width, int width, int heig
 // most of its neighbours where they differ by less than the window holds.
 void search_windows(const std::vector<float>& half_disparity, int half_width, int levels, const StereoWindow& window,
                     std::vector<std::int16_t>& lowest);
+
+// How many grey levels of grain the pictures carry, measured in `window` of
+// the left one: what is left of each picture under a 5x5 blur is its fine
+// detail, and the fine detail the two eyes share, at the disparity found,
+// is the scene's; the rest, which moves at random between them, is grain.
+// 0 where too little of the window has a disparity to tell. `shared` is
+// given the grey levels of the fine detail the eyes do share.
+float grain(const std::uint8_t* left, const std::uint8_t* right, int width, int height, const std::vector<float>& disparity,
+            const StereoWindow& window, float* shared = nullptr);
+
+// The smoothing a grain of so many grey levels calls for (StereoConfig::denoise), 0 for none:
+// gentle while the eyes share as much fine detail as there is grain, since that detail is what
+// is matched, and stronger the less of it there is under the grain.
+float denoise_for(float grain, float shared);
 
 // Remove patches of fewer than 150 pixels whose disparity stands apart
 // from their surroundings by more than a pixel.
@@ -235,6 +264,10 @@ public:
     int levels() const noexcept { return levels_; }
     // The backend that did the matching of the last call.
     const char* backend() const noexcept { return last_backend_; }
+    // The grain measured in the pictures, grey levels, and the smoothing the last match gave them (0: none).
+    float grain() const noexcept { return grain_; }
+    float shared() const noexcept { return shared_; }
+    float denoised() const noexcept { return denoised_; }
     // Where the last call's time went.
     const StereoTimes& times() const noexcept { return times_; }
 
@@ -262,6 +295,8 @@ private:
     std::vector<Size> sizes_;
     std::vector<std::int16_t> lowest_;
     std::vector<float> eyes_[2], flows_[2], disparity_, depth_;
+    std::vector<std::uint8_t> smoothed_[2];
+    float grain_ = 0.0f, shared_ = 0.0f, denoised_ = 0.0f;
 };
 
 } // namespace dense_mapping

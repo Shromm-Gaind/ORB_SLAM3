@@ -139,7 +139,8 @@ public:
     // timestamp must be the one given to System::TrackStereo for the same
     // frame. CV_32FC1 is metres (NaN = invalid); CV_16UC1 is millimetres
     // (0 = invalid). Cheap: decimates and returns. Safe to call from any
-    // thread.
+    // thread. A sensor whose depthSource is "stereo" takes one too: a
+    // pair of the same time is then not matched.
     void PushDepth(const cv::Mat& depth, double timestamp, int sensor = 0);
 
     // Whether the given sensor's depth is matched here (depthSource "stereo").

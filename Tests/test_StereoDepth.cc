@@ -361,3 +361,67 @@ TEST(StereoDepth, APyramidIsNoDeeperThanTheRangeIsLong)
     expectSquareMatched(s, m.disparity(s.left.data(), s.right.data()), 1.0f);
     EXPECT_EQ(m.halvings(), 1);
 }
+
+namespace {
+
+std::vector<std::uint8_t> Speckled(int width, int height, int shift, float grain, unsigned seed)
+{
+    std::vector<std::uint8_t> picture(static_cast<std::size_t>(width) * height);
+    for (int y = 0; y < height; ++y)
+        for (int x = 0; x < width; ++x)
+        {
+            const int at = x + shift;
+            float value = 60.0f + 50.0f * static_cast<float>(((at / 9) + (y / 7)) % 3) + 12.0f * static_cast<float>((at * 7 + y * 13) % 5);
+            float sum = 0.0f;
+            for (int k = 0; k < 4; ++k)
+            {
+                seed = seed * 1664525u + 1013904223u;
+                sum += static_cast<float>(seed >> 8) * (1.0f / 16777216.0f);
+            }
+            value += grain * (sum - 2.0f) * 1.7320508f;
+            picture[static_cast<std::size_t>(y) * width + x] = static_cast<std::uint8_t>(std::min(std::max(value + 0.5f, 0.0f), 255.0f));
+        }
+    return picture;
+}
+
+} // namespace
+
+TEST(StereoDepth, GrainIsWhatTheTwoEyesDoNotShareOfTheirFineDetail)
+{
+    const int width = 160, height = 96, shift = 6;
+    const std::vector<float> disparity(static_cast<std::size_t>(width) * height, static_cast<float>(shift));
+    const dense_mapping::StereoWindow window{40, 24, 80, 48};
+    const auto measured = [&](float grain) {
+        const std::vector<std::uint8_t> left = Speckled(width, height, 0, grain, 1u), right = Speckled(width, height, shift, grain, 99u);
+        return dense_mapping::stereo::grain(left.data(), right.data(), width, height, disparity, window);
+    };
+    EXPECT_LT(measured(0.0f), 1.0f);
+    EXPECT_NEAR(measured(10.0f), 10.0f, 2.0f);
+    EXPECT_NEAR(measured(20.0f), 20.0f, 4.0f);
+    EXPECT_EQ(dense_mapping::stereo::denoise_for(1.0f, 5.0f), 0.0f);
+    EXPECT_GT(dense_mapping::stereo::denoise_for(8.0f, 8.0f), dense_mapping::stereo::denoise_for(16.0f, 16.0f));
+    EXPECT_GT(dense_mapping::stereo::denoise_for(12.0f, 12.0f), dense_mapping::stereo::denoise_for(12.0f, 2.0f));
+}
+
+TEST(StereoDepth, SmoothingTakesTheGrainAndLeavesAnEdgeWhereItWas)
+{
+    const int width = 96, height = 64;
+    std::vector<std::uint8_t> clean(static_cast<std::size_t>(width) * height), grainy(clean.size());
+    unsigned seed = 7u;
+    for (int y = 0; y < height; ++y)
+        for (int x = 0; x < width; ++x)
+        {
+            const std::size_t at = static_cast<std::size_t>(y) * width + x;
+            clean[at] = x < width / 2 ? 60 : 180;
+            seed = seed * 1664525u + 1013904223u;
+            grainy[at] = static_cast<std::uint8_t>(clean[at] + static_cast<int>((seed >> 16) % 41) - 20);
+        }
+    const auto backend = dense_mapping::make_cpu_stereo_backend();
+    ASSERT_TRUE(backend->denoise(grainy.data(), width, height, 0.8f));
+    double apart = 0.0;
+    for (std::size_t at = 0; at < clean.size(); ++at)
+        apart += std::abs(static_cast<int>(grainy[at]) - static_cast<int>(clean[at]));
+    EXPECT_LT(apart / static_cast<double>(clean.size()), 4.0);
+    EXPECT_LT(grainy[static_cast<std::size_t>(32) * width + width / 2 - 3], 90);
+    EXPECT_GT(grainy[static_cast<std::size_t>(32) * width + width / 2 + 2], 150);
+}

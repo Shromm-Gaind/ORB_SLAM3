@@ -285,6 +285,8 @@ bool ReadAll(int fd, std::uint8_t* into, std::size_t n)
 struct Frame {
     bridge::PairHeader header;
     cv::Mat left, right;
+    // The left eye's depth where the stream brought one with the pair: 16-bit millimetres, 0 for none.
+    cv::Mat depth;
 };
 
 // The tracked pair's newest frame, kept for the watch on what moves.
@@ -299,6 +301,10 @@ struct Watched {
         frame.header = from.header;
         from.left.copyTo(frame.left);
         from.right.copyTo(frame.right);
+        if (from.depth.empty())
+            frame.depth.release();
+        else
+            from.depth.copyTo(frame.depth);
         fresh = true;
     }
 
@@ -639,6 +645,12 @@ void ReadStream(const Options& options, ORB_SLAM3::DenseMapping* dense, FrameQue
                 std::atomic<bool>& ended, Watched* watched)
 {
     std::map<std::uint16_t, int> sensors;
+    struct Brought {
+        std::uint64_t stamp_ns = 0;
+        cv::Mat depth;
+        bool said = false;
+    };
+    std::map<std::uint16_t, Brought> depths;
     std::vector<std::uint8_t> header(bridge::kHeaderBytes);
     std::vector<std::uint8_t> samples;
     while (!gStop)
@@ -673,6 +685,28 @@ void ReadStream(const Options& options, ORB_SLAM3::DenseMapping* dense, FrameQue
             }
             if (!ReadAll(fd, header.data() + bridge::kPrefixBytes, header.size() - bridge::kPrefixBytes))
                 break;
+            if (bridge::IsDepth(header.data()))
+            {
+                const auto pair = bridge::Read<std::uint16_t>(header.data(), 6);
+                const auto width = bridge::Read<std::uint32_t>(header.data(), 28), height = bridge::Read<std::uint32_t>(header.data(), 32);
+                const auto bytes = bridge::Read<std::uint32_t>(header.data(), 116);
+                if (width == 0 || height == 0 || std::uint64_t(width) * height * sizeof(std::uint16_t) != bytes)
+                {
+                    std::cerr << "[Bridge] not a depth message; closing" << std::endl;
+                    break;
+                }
+                Brought& brought = depths[pair];
+                brought.stamp_ns = bridge::Read<std::uint64_t>(header.data(), 16);
+                brought.depth.create(static_cast<int>(height), static_cast<int>(width), CV_16UC1);
+                if (!ReadAll(fd, brought.depth.data, bytes))
+                    break;
+                if (!brought.said)
+                {
+                    brought.said = true;
+                    std::cout << "[Bridge] pair " << pair << " comes with its depth, which is used in place of matching it here" << std::endl;
+                }
+                continue;
+            }
             Frame frame;
             if (!bridge::ParseHeader(header.data(), frame.header))
             {
@@ -684,8 +718,13 @@ void ReadStream(const Options& options, ORB_SLAM3::DenseMapping* dense, FrameQue
             frame.right.create(static_cast<int>(h.height), static_cast<int>(h.width), CV_8UC1);
             if (!ReadAll(fd, frame.left.data, h.eye_bytes) || !ReadAll(fd, frame.right.data, h.eye_bytes))
                 break;
+            const auto brought = depths.find(h.pair_id);
+            if (brought != depths.end() && brought->second.stamp_ns == h.sim_time_ns && brought->second.depth.size() == frame.left.size())
+                frame.depth = std::move(brought->second.depth);
             if (h.name == options.track)
             {
+                if (dense && !frame.depth.empty())
+                    dense->PushDepth(frame.depth, 1e-9 * static_cast<double>(h.sim_time_ns), 0);
                 if (watched)
                     watched->Offer(frame);
                 queue.Push(std::move(frame));
@@ -703,7 +742,9 @@ void ReadStream(const Options& options, ORB_SLAM3::DenseMapping* dense, FrameQue
                                                                    : std::string(" is not used"))
                           << std::endl;
             }
-            if (found->second > 0)
+            if (found->second > 0 && !frame.depth.empty())
+                dense->PushDepth(frame.depth, 1e-9 * static_cast<double>(h.sim_time_ns), found->second);
+            else if (found->second > 0)
                 dense->PushStereo(frame.left, frame.right, 1e-9 * static_cast<double>(h.sim_time_ns), found->second);
         }
         close(fd);
@@ -736,7 +777,8 @@ void WatchMovers(double hz, float reach, int decimation, const dense_mapping::De
     double matchMs = 0;
     Frame frame;
     cv::Mat before, flowX, flowY;
-    std::vector<float> depthBefore;
+    std::vector<float> depthBefore, given;
+    bool depthBrought = false;
     Sophus::SE3f beforeTcw;
     std::uint64_t beforeNs = 0;
     cv::Ptr<cv::DISOpticalFlow> dis;
@@ -757,7 +799,13 @@ void WatchMovers(double hz, float reach, int decimation, const dense_mapping::De
             continue;
         const auto& h = frame.header;
         const int width = static_cast<int>(h.width), height = static_cast<int>(h.height);
-        if (!matcher || matcher->width() != width || matcher->height() != height)
+        const bool brought = !frame.depth.empty();
+        if (brought != depthBrought)
+        {
+            depthBrought = brought;
+            std::cout << "[Bridge] the watch on what moves: " << (brought ? "the depth the stream brings" : "matched here") << std::endl;
+        }
+        if (!brought && (!matcher || matcher->width() != width || matcher->height() != height))
         {
             dense_mapping::StereoConfig cfg;
             cfg.eight_paths = config.stereo_eight_paths;
@@ -767,6 +815,7 @@ void WatchMovers(double hz, float reach, int decimation, const dense_mapping::De
             cfg.pyramid = config.stereo_pyramid;
             cfg.fovea = config.stereo_fovea;
             cfg.fovea_at_full_size_only = config.stereo_fovea_top_only;
+            cfg.denoise = config.stereo_denoise;
             std::unique_ptr<dense_mapping::StereoBackend> device;
             if (config.stereo_backend == "sycl")
                 device = dense_mapping::make_sycl_stereo_backend();
@@ -776,9 +825,24 @@ void WatchMovers(double hz, float reach, int decimation, const dense_mapping::De
                       << reach << " m, " << matcher->levels() << " disparity levels"
                       << (cfg.coarse_to_fine ? ", coarse to fine with a fovea of " + std::to_string(cfg.fovea) : std::string()) << std::endl;
         }
-        matcher->look_at(h.cx_px + h.focal_px * gaze.Right(), h.cy_px);
         const auto started = std::chrono::steady_clock::now();
-        const std::vector<float>& depth = matcher->depth(frame.left.data, frame.right.data);
+        if (brought)
+        {
+            given.resize(static_cast<std::size_t>(width) * height);
+            for (int y = 0; y < height; ++y)
+            {
+                const std::uint16_t* row = frame.depth.ptr<std::uint16_t>(y);
+                float* out = given.data() + static_cast<std::size_t>(y) * width;
+                for (int x = 0; x < width; ++x)
+                {
+                    const float metres = 1e-3f * static_cast<float>(row[x]);
+                    out[x] = metres >= kNearest && metres <= reach ? metres : std::numeric_limits<float>::quiet_NaN();
+                }
+            }
+        }
+        else
+            matcher->look_at(h.cx_px + h.focal_px * gaze.Right(), h.cy_px);
+        const std::vector<float>& depth = brought ? given : matcher->depth(frame.left.data, frame.right.data);
         matchMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
         dense_mapping::Intrinsics K;
         K.fx = K.fy = h.focal_px;
