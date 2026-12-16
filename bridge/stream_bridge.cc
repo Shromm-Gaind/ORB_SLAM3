@@ -89,6 +89,7 @@ struct Options {
     bool counts_log = false;
     bool cloud_log = false;
     bool scan_log = false;
+    bool points_log = false;
     bool mask_movers = false;
     double eye_height_m = 0.5;
     bool stereo_odometry = false;
@@ -147,6 +148,7 @@ void Usage()
                  "                       levels as sent and as every hit has them (bridge/README.md)\n"
                  "  --cloud-log          with --log-dir, write cloud.bin: each finer window's points of the dense cloud, and how well\n"
                  "                       each fixes its height and its place along its ray (six floats a point)\n"
+                 "  --points-log         with --log-dir, write points.bin: each tracked frame's pose and the map points it tracked\n"
                  "  --scan-log           with --log-dir and --counts-log, write scans.bin: every depth scan as the map takes\n"
                  "                       it or gives it back, with each counted window's time between them\n"
                  "  --counts-log         with --log-dir, write counts.bin: each finer window's voxels, how many keyframes\n"
@@ -216,6 +218,7 @@ bool Parse(int argc, char** argv, Options& o)
         else if (a == "--counts-log") o.counts_log = true;
         else if (a == "--cloud-log") o.cloud_log = true;
         else if (a == "--scan-log") o.scan_log = true;
+        else if (a == "--points-log") o.points_log = true;
         else if (a == "--mask-movers") o.mask_movers = true;
         else if (a == "--eye-height-m") { std::string v; if (!value(v)) return false; o.eye_height_m = std::max(0.05, std::atof(v.c_str())); }
         else if (a == "--stereo-odometry") o.stereo_odometry = true;
@@ -1168,6 +1171,31 @@ void SendWindows(double hz, int minHits, float fine, dense_mapping::SurfaceOptio
     }
 }
 
+// One tracked frame to points.bin: its time (u64 ns), the camera's pose in the map as 12 floats
+// (the rows of [R|t] of T_camera_map), a count (u32), and for each map point the frame tracked 7
+// floats: where it is in the map, the pixel it was seen at, how many observations hold it, and
+// the pyramid level it was seen at.
+void LogPoints(std::ofstream& out, std::vector<float>& record, std::uint64_t stamp_ns, const Sophus::SE3f& Tcw,
+               const std::vector<cv::KeyPoint>& keys, const std::vector<ORB_SLAM3::MapPoint*>& points)
+{
+    record.clear();
+    for (std::size_t i = 0; i < keys.size() && i < points.size(); ++i)
+    {
+        ORB_SLAM3::MapPoint* point = points[i];
+        if (!point || point->isBad())
+            continue;
+        const Eigen::Vector3f at = point->GetWorldPos();
+        record.insert(record.end(), {at.x(), at.y(), at.z(), keys[i].pt.x, keys[i].pt.y, static_cast<float>(point->Observations()),
+                                     static_cast<float>(keys[i].octave)});
+    }
+    const Eigen::Matrix<float, 3, 4, Eigen::RowMajor> pose = Tcw.matrix3x4();
+    const std::uint32_t count = static_cast<std::uint32_t>(record.size() / 7);
+    out.write(reinterpret_cast<const char*>(&stamp_ns), sizeof(stamp_ns));
+    out.write(reinterpret_cast<const char*>(pose.data()), 12 * sizeof(float));
+    out.write(reinterpret_cast<const char*>(&count), sizeof(count));
+    out.write(reinterpret_cast<const char*>(record.data()), static_cast<std::streamsize>(record.size() * sizeof(float)));
+}
+
 // Twice a second, the occupancy grid's columns in a window round the vehicle, in base_link's
 // axes: for each column whether any voxel of it is known, and its lowest and highest occupied
 // level (the layout is in bridge/README.md).
@@ -1295,7 +1323,10 @@ int main(int argc, char** argv)
     }
     const int outFd = socket(outInfo->ai_family, outInfo->ai_socktype, outInfo->ai_protocol);
 
-    std::ofstream tum, matches;
+    std::ofstream tum, matches, pointsLog;
+    if (options.points_log && !options.log_dir.empty())
+        pointsLog.open(options.log_dir + "/points.bin", std::ios::binary);
+    std::vector<float> pointsRecord;
     if (!options.log_dir.empty())
     {
         tum.open(options.log_dir + "/vslam.tum");
@@ -1420,6 +1451,8 @@ int main(int argc, char** argv)
         }
         if (slam.GetTrackingState() == ORB_SLAM3::Tracking::OK || slam.GetTrackingState() == ORB_SLAM3::Tracking::OK_KLT)
         {
+            if (pointsLog.is_open())
+                LogPoints(pointsLog, pointsRecord, h.sim_time_ns, Tcw, slam.GetTrackedKeyPointsUn(), slam.GetTrackedMapPoints());
             trackedPoses.Put(h.sim_time_ns, Tcw);
             constexpr double kLongestGap = 0.5;
             constexpr float kLookAhead = 1.0f, kWidestTurn = 0.6f;
