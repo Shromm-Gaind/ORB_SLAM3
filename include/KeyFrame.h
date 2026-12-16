@@ -327,6 +327,9 @@ public:
 
     // Variables used by the tracking
     long unsigned int mnTrackReferenceForFrame;
+    // How many of a frame's points the keyframe observes, counted for frame mnTrackVotesForFrame.
+    long unsigned int mnTrackVotesForFrame = 0;
+    int mnTrackVotes = 0;
     long unsigned int mnFuseTargetForKF;
 
     // Variables used by the local mapping

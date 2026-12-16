@@ -3973,83 +3973,72 @@ void Tracking::UpdateLocalPoints()
 
 void Tracking::UpdateLocalKeyFrames()
 {
-    // Each map point vote for the keyframes in which it has been observed
-    map<KeyFrame*,int> keyframeCounter;
-    if(!mpAtlas->isImuInitialized() || (mCurrentFrame.mnId<mnLastRelocFrameId+2))
+    // Each map point votes for the keyframes in which it has been observed. The vote is counted
+    // on the keyframe itself and the local map takes the kMostLocalKeyFrames that share most.
+    // Standing still every keyframe sees every point and the map grows by one every few seconds,
+    // so once the points have more than kMostVotes observers between them only every few of
+    // them vote: the same keyframes win on a part of the votes.
+    const long unsigned int frame = mCurrentFrame.mnId;
+    vector<KeyFrame*> vpVoted;
+    Frame& voting = (!mpAtlas->isImuInitialized() || (mCurrentFrame.mnId<mnLastRelocFrameId+2)) ? mCurrentFrame : mLastFrame;
+    vector<MapPoint*> vpVoters;
+    size_t observers = 0;
+    for(int i=0; i<voting.N; i++)
     {
-        for(int i=0; i<mCurrentFrame.N; i++)
+        MapPoint* pMP = voting.mvpMapPoints[i];
+        if(!pMP)
+            continue;
+        if(pMP->isBad())
         {
-            MapPoint* pMP = mCurrentFrame.mvpMapPoints[i];
-            if(pMP)
-            {
-                if(!pMP->isBad())
-                {
-                    const map<KeyFrame*,tuple<int,int>> observations = pMP->GetObservations();
-                    for(map<KeyFrame*,tuple<int,int>>::const_iterator it=observations.begin(), itend=observations.end(); it!=itend; it++)
-                        keyframeCounter[it->first]++;
-                }
-                else
-                {
-                    mCurrentFrame.mvpMapPoints[i]=NULL;
-                }
-            }
+            voting.mvpMapPoints[i]=NULL;
+            continue;
         }
+        vpVoters.push_back(pMP);
+        observers += pMP->Observers();
     }
-    else
+    const size_t every = max<size_t>(1, (observers+kMostVotes-1)/kMostVotes);
+    for(size_t i=0; i<vpVoters.size(); i+=every)
     {
-        for(int i=0; i<mLastFrame.N; i++)
+        vpVoters[i]->ForEachObserver([&](KeyFrame* pKF)
         {
-            // Using lastframe since current frame has not matches yet
-            if(mLastFrame.mvpMapPoints[i])
+            if(pKF->mnTrackVotesForFrame!=frame)
             {
-                MapPoint* pMP = mLastFrame.mvpMapPoints[i];
-                if(!pMP)
-                    continue;
-                if(!pMP->isBad())
-                {
-                    const map<KeyFrame*,tuple<int,int>> observations = pMP->GetObservations();
-                    for(map<KeyFrame*,tuple<int,int>>::const_iterator it=observations.begin(), itend=observations.end(); it!=itend; it++)
-                        keyframeCounter[it->first]++;
-                }
-                else
-                {
-                    // MODIFICATION
-                    mLastFrame.mvpMapPoints[i]=NULL;
-                }
+                pKF->mnTrackVotesForFrame = frame;
+                pKF->mnTrackVotes = 0;
+                vpVoted.push_back(pKF);
             }
-        }
+            pKF->mnTrackVotes++;
+        });
     }
 
+    vpVoted.erase(remove_if(vpVoted.begin(), vpVoted.end(), [](KeyFrame* pKF){ return pKF->isBad(); }), vpVoted.end());
+    const auto sharesMore = [](const KeyFrame* a, const KeyFrame* b)
+    {
+        return a->mnTrackVotes!=b->mnTrackVotes ? a->mnTrackVotes>b->mnTrackVotes : a->mnId>b->mnId;
+    };
+    if(vpVoted.size()>kMostLocalKeyFrames)
+    {
+        nth_element(vpVoted.begin(), vpVoted.begin()+kMostLocalKeyFrames, vpVoted.end(), sharesMore);
+        vpVoted.resize(kMostLocalKeyFrames);
+    }
 
-    int max=0;
     KeyFrame* pKFmax= static_cast<KeyFrame*>(NULL);
 
     mvpLocalKeyFrames.clear();
-    mvpLocalKeyFrames.reserve(3*keyframeCounter.size());
-
-    // All keyframes that observe a map point are included in the local map. Also check which keyframe shares most points
-    for(map<KeyFrame*,int>::const_iterator it=keyframeCounter.begin(), itEnd=keyframeCounter.end(); it!=itEnd; it++)
+    mvpLocalKeyFrames.reserve(3*vpVoted.size());
+    for(KeyFrame* pKF : vpVoted)
     {
-        KeyFrame* pKF = it->first;
-
-        if(pKF->isBad())
-            continue;
-
-        if(it->second>max)
-        {
-            max=it->second;
-            pKFmax=pKF;
-        }
-
+        if(!pKFmax || sharesMore(pKF, pKFmax))
+            pKFmax = pKF;
         mvpLocalKeyFrames.push_back(pKF);
-        pKF->mnTrackReferenceForFrame = mCurrentFrame.mnId;
+        pKF->mnTrackReferenceForFrame = frame;
     }
 
     // Include also some not-already-included keyframes that are neighbors to already-included keyframes
     for(vector<KeyFrame*>::const_iterator itKF=mvpLocalKeyFrames.begin(), itEndKF=mvpLocalKeyFrames.end(); itKF!=itEndKF; itKF++)
     {
         // Limit the number of keyframes
-        if(mvpLocalKeyFrames.size()>80) // 80
+        if(mvpLocalKeyFrames.size()>kMostLocalKeyFrames)
             break;
 
         KeyFrame* pKF = *itKF;
@@ -4099,12 +4088,12 @@ void Tracking::UpdateLocalKeyFrames()
     }
 
     // Add 10 last temporal KFs (mainly for IMU)
-    if((mSensor == System::IMU_MONOCULAR || mSensor == System::IMU_STEREO || mSensor == System::IMU_RGBD) &&mvpLocalKeyFrames.size()<80)
+    const size_t Nd = 20;
+    if((mSensor == System::IMU_MONOCULAR || mSensor == System::IMU_STEREO || mSensor == System::IMU_RGBD) &&mvpLocalKeyFrames.size()<kMostLocalKeyFrames+Nd)
     {
         KeyFrame* tempKeyFrame = mCurrentFrame.mpLastKeyFrame;
 
-        const int Nd = 20;
-        for(int i=0; i<Nd; i++){
+        for(size_t i=0; i<Nd; i++){
             if (!tempKeyFrame)
                 break;
             if(tempKeyFrame->mnTrackReferenceForFrame!=mCurrentFrame.mnId)

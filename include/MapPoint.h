@@ -125,6 +125,20 @@ public:
     KeyFrame* GetReferenceKeyFrame();
 
     std::map<KeyFrame*,std::tuple<int,int>> GetObservations();
+    // How many keyframes observe the point.
+    size_t Observers()
+    {
+        std::unique_lock<std::mutex> lock(mMutexFeatures);
+        return mObservations.size();
+    }
+    // Calls `seen` with each keyframe that observes the point, without copying the observations.
+    template<class Seen>
+    void ForEachObserver(Seen&& seen)
+    {
+        std::unique_lock<std::mutex> lock(mMutexFeatures);
+        for(const auto& observation : mObservations)
+            seen(observation.first);
+    }
     int Observations();
 
     void AddObservation(KeyFrame* pKF,int idx);

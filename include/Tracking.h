@@ -318,6 +318,11 @@ protected:
 
     //Local Map
     KeyFrame* mpReferenceKF;
+    // The most keyframes tracking takes into its local map by the points they share with the frame.
+    static constexpr size_t kMostLocalKeyFrames = 80;
+    // The most observers the frame's points are asked for in choosing them: each is a step through
+    // a point's observations, a third of a microsecond on the rig's computer.
+    static constexpr size_t kMostVotes = 8000;
     std::vector<KeyFrame*> mvpLocalKeyFrames;
     std::vector<MapPoint*> mvpLocalMapPoints;
     
