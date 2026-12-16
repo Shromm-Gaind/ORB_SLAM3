@@ -76,7 +76,8 @@ OccupancyGrid::OccupancyGrid(const DenseConfig& cfg)
       l_miss_(prob_to_log_odds(cfg.occ_prob_miss)), l_min_(prob_to_log_odds(cfg.occ_prob_min)),
       l_max_(prob_to_log_odds(cfg.occ_prob_max)), l_occ_(prob_to_log_odds(cfg.occ_threshold)),
       surface_margin_(std::max(0.0f, cfg.occ_surface_margin)),
-      disparity_margin_px_(std::max(0.0f, cfg.occ_disparity_margin_px))
+      disparity_margin_px_(std::max(0.0f, cfg.occ_disparity_margin_px)),
+      disparity_sd_px_(std::max(0.0f, cfg.disparity_sd_px))
 {
     // A hit must raise the odds and a miss must lower them, whatever was configured.
     l_hit_ = std::max(l_hit_, 1e-3f);
@@ -92,7 +93,7 @@ void OccupancyGrid::clear()
     cached_block_ = nullptr;
 }
 
-void OccupancyGrid::vote(int ix, int iy, int iz, bool hit, int sign)
+void OccupancyGrid::vote(int ix, int iy, int iz, bool hit, int sign, std::uint32_t sure)
 {
     std::uint64_t key;
     if (!pack_block(ix >> kBlockBits, iy >> kBlockBits, iz >> kBlockBits, key))
@@ -129,10 +130,18 @@ void OccupancyGrid::vote(int ix, int iy, int iz, bool hit, int sign)
     if (sign > 0)
     {
         if (n != std::numeric_limits<std::uint16_t>::max())
+        {
             ++n;
+            if (hit)
+                c.sure += sure;
+        }
     }
     else if (n != 0)
+    {
         --n;
+        if (hit)
+            c.sure = n == 0 ? 0 : c.sure - std::min(c.sure, sure);
+    }
     const bool is_observed = (c.hits | c.misses) != 0;
 
     if (!was_observed && is_observed)
@@ -184,12 +193,28 @@ void OccupancyGrid::apply(const DepthFrame& f, const Pose& Twc, int sign)
     };
 
     // ---- Pass 1: every valid pixel marks its endpoint voxel occupied ----
+    const bool weighing = disparity_sd_px_ > 0.0f && f.fb > 0.0f;
+    const float half = voxel_ / (2.0f * std::sqrt(2.0f));
     Eigen::Vector3f g;
     for (int r = 0; r < f.height; ++r)
+    {
+        const float yn = (static_cast<float>(f.offset + r * f.stride) - f.K.cy) / f.K.fy;
         for (int c = 0; c < f.width; ++c)
-            if (endpoint(r, c, g))
-                vote(static_cast<int>(std::floor(g.x())), static_cast<int>(std::floor(g.y())),
-                     static_cast<int>(std::floor(g.z())), /*hit=*/true, sign);
+        {
+            if (!endpoint(r, c, g))
+                continue;
+            std::uint32_t sure = kWhole;
+            if (weighing)
+            {
+                const float z = static_cast<float>(f.depth_mm[static_cast<std::size_t>(r) * f.width + c]) * 0.001f;
+                const float x = xn[static_cast<std::size_t>(c)];
+                const float along = disparity_sd_px_ * z * z / f.fb * std::sqrt(x * x + yn * yn + 1.0f);
+                sure = std::max<std::uint32_t>(1, static_cast<std::uint32_t>(std::lround(static_cast<float>(kWhole) * std::erf(half / along))));
+            }
+            vote(static_cast<int>(std::floor(g.x())), static_cast<int>(std::floor(g.y())),
+                 static_cast<int>(std::floor(g.z())), /*hit=*/true, sign, sure);
+        }
+    }
 
     // How far along the ray through (r, c), as a fraction of it, the ray
     // is still clear of what it ends on: the surface margin from the plane
@@ -289,7 +314,7 @@ void OccupancyGrid::apply(const DepthFrame& f, const Pose& Twc, int sign)
 
 float OccupancyGrid::log_odds(const Cell& c) const
 {
-    const float l = static_cast<float>(c.hits) * l_hit_ + static_cast<float>(c.misses) * l_miss_;
+    const float l = static_cast<float>(c.sure) / static_cast<float>(kWhole) * l_hit_ + static_cast<float>(c.misses) * l_miss_;
     return std::min(l_max_, std::max(l_min_, l));
 }
 
@@ -333,7 +358,7 @@ bool OccupancyGrid::matter_within(const Eigen::Vector3f& origin, const Eigen::Ve
             return false;
         const Cell* c = find_cell(static_cast<int>(std::floor(g.x())), static_cast<int>(std::floor(g.y())),
                                   static_cast<int>(std::floor(g.z())));
-        if (c && c->hits >= min_hits && classify(*c) == Occupancy::Occupied)
+        if (c && c->sure + kWhole / 2 >= static_cast<std::uint32_t>(std::max(min_hits, 0)) * kWhole && classify(*c) == Occupancy::Occupied)
             return true;
     }
     return false;
@@ -378,12 +403,12 @@ void OccupancyGrid::box(const Eigen::Vector3f& lo, int nx, int ny, int nz, std::
                 const int local = ((ix & mask) << (2 * kBlockBits)) | ((iy & mask) << kBlockBits) | (iz & mask);
                 const Cell& c = block->cells[static_cast<std::size_t>(local)];
                 Occupancy state = classify(c);
-                if (state == Occupancy::Occupied && static_cast<int>(c.hits) < min_hits)
+                if (state == Occupancy::Occupied && c.sure + kWhole / 2 < static_cast<std::uint32_t>(std::max(min_hits, 0)) * kWhole)
                     state = Occupancy::Free;
                 states[at] = static_cast<std::uint8_t>(state);
                 if (counts)
                 {
-                    (*counts)[2 * at] = static_cast<std::uint16_t>(std::min<std::uint32_t>(c.hits, 65535u));
+                    (*counts)[2 * at] = static_cast<std::uint16_t>(std::min<std::uint32_t>((c.sure + kWhole / 2) / kWhole, 65535u));
                     (*counts)[2 * at + 1] = static_cast<std::uint16_t>(std::min<std::uint32_t>(c.misses, 65535u));
                 }
             }

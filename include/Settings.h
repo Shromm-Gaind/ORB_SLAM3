@@ -96,6 +96,8 @@ namespace ORB_SLAM3 {
         Sophus::SE3f Tbc() {return Tbc_;}
         bool insertKFsWhenLost() {return insertKFsWhenLost_;}
         float keyframeGapStill() {return keyframeGapStill_;}
+        float secondCorrectionAccPrior() {return secondCorrectionAccPrior_;}
+        float turnCorrectionDeg() {return turnCorrectionDeg_;}
         bool fastInit() {return fastInit_;}
 
         float depthMapFactor() {return depthMapFactor_;}
@@ -228,6 +230,8 @@ namespace ORB_SLAM3 {
         Sophus::SE3f Tbc_;
         bool insertKFsWhenLost_;
         float keyframeGapStill_ = 0.5f;
+        float secondCorrectionAccPrior_ = 0.0f;
+        float turnCorrectionDeg_ = 0.0f;
         bool fastInit_ = false;
 
         /*

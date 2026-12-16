@@ -161,6 +161,8 @@ bool DenseMapping::LoadConfig(const std::string& strSettingsFile, dense_mapping:
     readOptional(fs, "DenseMapping.decimation", cfg.decimation);
     readOptional(fs, "DenseMapping.minDepth", cfg.min_depth_m);
     readOptional(fs, "DenseMapping.maxDepth", cfg.max_depth_m);
+    readOptional(fs, "DenseMapping.depthEdge", cfg.depth_edge);
+    readOptional(fs, "DenseMapping.disparitySd", cfg.disparity_sd_px);
     readOptional(fs, "DenseMapping.voxelSize", cfg.voxel_size_m);
     readOptional(fs, "DenseMapping.minVoxelPoints", cfg.min_voxel_points);
     readOptional(fs, "DenseMapping.reintegrateTrans", cfg.reintegrate_trans_m);
@@ -380,10 +382,10 @@ void DenseMapping::PushDepth(const cv::Mat& depth, double timestamp, int sensor)
     td.t = timestamp;
     if (depth.type() == CV_32FC1)
         td.frame = dense_mapping::decimate_depth_f32(depth.ptr<float>(0), depth.cols, depth.rows, depth.step, s.K,
-                                                     mCfg.decimation, s.min_depth_m, s.max_depth_m);
+                                                     mCfg.decimation, s.min_depth_m, s.max_depth_m, mCfg.depth_edge);
     else if (depth.type() == CV_16UC1)
         td.frame = dense_mapping::decimate_depth_u16(depth.ptr<std::uint16_t>(0), depth.cols, depth.rows, depth.step,
-                                                     s.K, mCfg.decimation, s.min_depth_m, s.max_depth_m);
+                                                     s.K, mCfg.decimation, s.min_depth_m, s.max_depth_m, mCfg.depth_edge);
     else
     {
         static bool warned = false;
@@ -506,7 +508,7 @@ void DenseMapping::MatchStereo(Pending& p)
 
     dense_mapping::DepthFrame frame = dense_mapping::decimate_depth_f32(
         depth.data(), p.pair.width, p.pair.height, static_cast<std::size_t>(p.pair.width) * sizeof(float), s.K,
-        mCfg.decimation, s.min_depth_m, s.max_depth_m);
+        mCfg.decimation, s.min_depth_m, s.max_depth_m, mCfg.depth_edge);
     frame.sensor = p.frame.sensor;
     frame.T_cam_sensor = p.frame.T_cam_sensor;
     frame.fb = p.frame.fb;

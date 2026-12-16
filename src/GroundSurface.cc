@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <queue>
 #include <thread>
+#include <tuple>
 
 #include <Eigen/Dense>
 
@@ -16,6 +18,11 @@ constexpr float kNaN = std::numeric_limits<float>::quiet_NaN();
 constexpr float kInf = std::numeric_limits<float>::infinity();
 constexpr double kLeastRoughness = 1.0e-6;
 constexpr double kLeastShare = 1.0e-4, kMostShare = 0.5;
+// The least step taken for one between columns, the voxels' own grain; how far under the body's
+// origin the ground it stands on may lie, and how thick the cloud's ground lies there.
+constexpr float kLeastStep = 0.1f, kUnderBody = 0.05f, kGroundThick = 0.25f;
+// Neighbours no nearer a column's plane than this count for little in it (m).
+constexpr double kLeastApart = 0.08;
 
 struct Tap {
     int di, dj;
@@ -66,9 +73,79 @@ void ForRows(int rows, int threads, F each)
 
 } // namespace
 
+std::vector<float> GroundSurface::Joined(const std::vector<Eigen::Vector3f>& driven, float climb) const
+{
+    const int n = n_;
+    const std::size_t cells = static_cast<std::size_t>(n) * n;
+    std::vector<float> ground(cells, kNaN);
+    std::vector<std::uint32_t> first(cells + 1, 0);
+    for (const Point& p: points_)
+        ++first[p.column + 1];
+    for (std::size_t c = 0; c < cells; ++c)
+        first[c + 1] += first[c];
+    std::vector<float> heights(points_.size());
+    {
+        std::vector<std::uint32_t> next(first.begin(), first.end() - 1);
+        for (const Point& p: points_)
+            heights[next[p.column]++] = p.z;
+    }
+    for (std::size_t c = 0; c < cells; ++c)
+        std::sort(heights.begin() + first[c], heights.begin() + first[c + 1]);
+    const auto lowest_from = [&](std::size_t c, float least) {
+        const auto end = heights.begin() + first[c + 1];
+        const auto found = std::lower_bound(heights.begin() + first[c], end, least);
+        return found == end ? kInf : *found;
+    };
+
+    using Reached = std::tuple<float, std::uint32_t, float>;
+    std::priority_queue<Reached, std::vector<Reached>, std::greater<Reached>> open;
+    for (const Eigen::Vector3f& at: driven)
+    {
+        const float fx = (at.x() - origin_.x()) / cell_, fy = (at.y() - origin_.y()) / cell_;
+        if (!(fx >= 0.0f && fx < static_cast<float>(n) && fy >= 0.0f && fy < static_cast<float>(n)))
+            continue;
+        const std::size_t c = static_cast<std::size_t>(fx) * n + static_cast<std::size_t>(fy);
+        const auto begin = heights.begin() + first[c];
+        const auto above = std::upper_bound(begin, heights.begin() + first[c + 1], at.z() + kUnderBody);
+        if (above == begin)
+            continue;
+        open.emplace(0.0f, static_cast<std::uint32_t>(c), lowest_from(c, *(above - 1) - kGroundThick));
+    }
+    const float step = std::max(climb * cell_, kLeastStep);
+    std::vector<std::uint8_t> done(cells, 0);
+    while (!open.empty())
+    {
+        const auto [cost, c, z] = open.top();
+        open.pop();
+        if (done[c])
+            continue;
+        done[c] = 1;
+        ground[c] = z;
+        const int i = static_cast<int>(c) / n, j = static_cast<int>(c) % n;
+        const int beside[4][2] = {{i - 1, j}, {i + 1, j}, {i, j - 1}, {i, j + 1}};
+        for (const auto& b: beside)
+        {
+            if (b[0] < 0 || b[0] >= n || b[1] < 0 || b[1] >= n)
+                continue;
+            const std::size_t to = static_cast<std::size_t>(b[0]) * n + b[1];
+            if (done[to])
+                continue;
+            if (first[to] == first[to + 1])
+            {
+                open.emplace(cost + 0.01f, static_cast<std::uint32_t>(to), z);
+                continue;
+            }
+            const float there = lowest_from(to, z - step);
+            if (there <= z + step)
+                open.emplace(cost + std::fabs(there - z) + 0.001f, static_cast<std::uint32_t>(to), there);
+        }
+    }
+    return ground;
+}
+
 void GroundSurface::fit(const Eigen::Vector3f& origin, float cell_m, int columns, float height_m, const std::vector<float>& xyz,
                         const std::vector<float>& precision, const std::vector<std::uint8_t>& states, int side, int levels, float level_m,
-                        const SurfaceOptions& options)
+                        const SurfaceOptions& options, const std::vector<Eigen::Vector3f>& driven)
 {
     origin_ = origin;
     cell_ = cell_m;
@@ -86,27 +163,37 @@ void GroundSurface::fit(const Eigen::Vector3f& origin, float cell_m, int columns
     share_ = 0.0f;
 
     points_.clear();
+    unplaced_ = 0;
     if (states.size() != static_cast<std::size_t>(side) * side * levels)
         return;
     const float disparity_variance = options.disparity_sd_px * options.disparity_sd_px;
-    const std::size_t count = std::min(xyz.size() / 3, precision.size() / 2);
+    const std::size_t count = std::min(xyz.size() / 3, precision.size() / 3);
+    const float half = cell_m / (2.0f * std::sqrt(2.0f));
     std::vector<float> lowest(cells, kInf);
     for (std::size_t p = 0; p < count; ++p)
     {
         const float fx = (xyz[p * 3] - origin.x()) / cell_m, fy = (xyz[p * 3 + 1] - origin.y()) / cell_m;
-        const float depth = precision[p * 2], pixel = precision[p * 2 + 1];
+        const float depth = precision[p * 3], pixel = precision[p * 3 + 1], sideways = precision[p * 3 + 2];
         if (!(fx >= 0.0f && fx < static_cast<float>(n) && fy >= 0.0f && fy < static_cast<float>(n)) || !(depth > 0.0f) || !(pixel > 0.0f))
             continue;
         const float z = xyz[p * 3 + 2];
         const int vx = static_cast<int>((xyz[p * 3] - origin.x()) / level_m), vy = static_cast<int>((xyz[p * 3 + 1] - origin.y()) / level_m);
         const int vz = static_cast<int>(std::floor((z - origin.z()) / level_m));
-        if (vx < 0 || vx >= side || vy < 0 || vy >= side || vz < 0 || vz >= levels
-            || states[(static_cast<std::size_t>(vx) * side + vy) * levels + vz] != static_cast<std::uint8_t>(Occupancy::Occupied))
+        if (vx < 0 || vx >= side || vy < 0 || vy >= side || vz < 0 || vz >= levels)
             continue;
+        const std::size_t voxel = (static_cast<std::size_t>(vx) * side + vy) * levels + vz;
+        const bool held = states[voxel] == static_cast<std::uint8_t>(Occupancy::Occupied);
+        const bool placed = !(options.placed > 0.0f && sideways > 0.0f
+                              && std::erf(half * std::sqrt(sideways) / options.disparity_sd_px) < options.placed);
         const int i = static_cast<int>(fx), j = static_cast<int>(fy);
         const std::uint32_t column = static_cast<std::uint32_t>(i * n + j);
+        if (!held || !placed)
+        {
+            unplaced_ += held ? 1 : 0;
+            continue;
+        }
         points_.push_back({column, (fx - static_cast<float>(i) - 0.5f) * cell_m, (fy - static_cast<float>(j) - 0.5f) * cell_m, z,
-                           disparity_variance / depth + 1.0f / pixel});
+                           disparity_variance / depth + 1.0f / pixel, 1.0f / pixel});
         lowest[column] = std::min(lowest[column], z);
     }
     if (points_.empty())
@@ -139,6 +226,20 @@ void GroundSurface::fit(const Eigen::Vector3f& origin, float cell_m, int columns
             start[static_cast<std::size_t>(i) * n + j] = *quartile;
         }
     });
+    const bool joined = options.joined > 0.0f && !driven.empty();
+    if (joined)
+    {
+        const std::vector<float> ground = Joined(driven, options.joined);
+        for (std::size_t c = 0; c < cells; ++c)
+        {
+            if (std::isfinite(ground[c]))
+            {
+                start[c] = ground[c];
+                if (lowest[c] < kInf)
+                    lowest[c] = std::max(lowest[c], ground[c]);
+            }
+        }
+    }
     std::vector<float> off;
     for (std::size_t c = 0; c < cells; ++c)
     {
@@ -152,7 +253,7 @@ void GroundSurface::fit(const Eigen::Vector3f& origin, float cell_m, int columns
     mean_ = start;
 
     std::vector<double> sum_precision(cells), sum_height(cells), sum_ground(cells), sum_looks(cells);
-    std::vector<float> weight(cells), height(cells), own(cells);
+    std::vector<float> weight(cells), height(cells), own(cells), before, before_x, before_y;
     const double elsewhere = 1.0 / std::max(static_cast<double>(height_m), 1.0e-3);
     for (int round = 0; round < options.rounds; ++round)
     {
@@ -186,6 +287,9 @@ void GroundSurface::fit(const Eigen::Vector3f& origin, float cell_m, int columns
         }
 
         const bool last = round + 1 == options.rounds;
+        before = mean_;
+        before_x = slope_x_;
+        before_y = slope_y_;
         ForRows(n, options.threads, [&](int i) {
             for (int j = 0; j < n; ++j)
             {
@@ -194,16 +298,25 @@ void GroundSurface::fit(const Eigen::Vector3f& origin, float cell_m, int columns
                 double s00 = 0, s01 = 0, s02 = 0, s11 = 0, s12 = 0, s22 = 0;
                 const float* weights = weight.data();
                 const float* heights = height.data();
+                const double here = before[cell], tilt_x = before_x[cell], tilt_y = before_y[cell];
+                const bool placed = joined && std::isfinite(here);
                 for (const Tap& tap: taps)
                 {
                     const int a = i + tap.di, b = j + tap.dj;
                     if (a < 0 || a >= n || b < 0 || b >= n)
                         continue;
                     const std::size_t at = static_cast<std::size_t>(a) * n + b;
-                    const double w = static_cast<double>(weights[at]) * tap.k;
+                    double w = static_cast<double>(weights[at]) * tap.k;
                     if (w == 0.0)
                         continue;
                     const double x = tap.x, y = tap.y, z = heights[at];
+                    if (placed)
+                    {
+                        const double apart = z - here - tilt_x * x - tilt_y * y;
+                        w *= std::exp(-0.5 * apart * apart / (kLeastApart * kLeastApart + roughness));
+                        if (w == 0.0)
+                            continue;
+                    }
                     a00 += w;
                     a01 += w * x;
                     a02 += w * y;
@@ -276,12 +389,16 @@ void GroundSurface::fit(const Eigen::Vector3f& origin, float cell_m, int columns
     share_ = static_cast<float>(share);
 }
 
-void GroundSurface::stand(float overhead_m, float extent_m)
+void GroundSurface::stand(float overhead_m, float extent_m, float farther)
 {
+    std::vector<float> nearest(mean_.size(), kInf);
+    for (const Point& p: points_)
+        nearest[p.column] = std::min(nearest[p.column], p.pixel_variance);
+    const float most = farther > 0.0f ? farther * farther : kInf;
     for (const Point& p: points_)
     {
         const float surface = mean_[p.column];
-        if (!std::isfinite(surface))
+        if (!std::isfinite(surface) || p.pixel_variance > most * nearest[p.column])
             continue;
         const float above = p.z - surface - slope_x_[p.column] * p.dx - slope_y_[p.column] * p.dy;
         if (above > overhead_m || (std::isfinite(standing_[p.column]) && above <= standing_[p.column]))

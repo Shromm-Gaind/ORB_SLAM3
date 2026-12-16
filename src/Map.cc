@@ -237,6 +237,7 @@ void Map::clear()
     mvpKeyFrameOrigins.clear();
     mbIMU_BA1 = false;
     mbIMU_BA2 = false;
+    mbIMU_Turned = false;
 }
 
 bool Map::IsInUse()
@@ -322,6 +323,18 @@ bool Map::GetIniertialBA2()
 {
     unique_lock<mutex> lock(mMutexMap);
     return mbIMU_BA2;
+}
+
+void Map::SetInertialTurned()
+{
+    unique_lock<mutex> lock(mMutexMap);
+    mbIMU_Turned = true;
+}
+
+bool Map::GetInertialTurned()
+{
+    unique_lock<mutex> lock(mMutexMap);
+    return mbIMU_Turned;
 }
 
 void Map::ChangeId(long unsigned int nId)

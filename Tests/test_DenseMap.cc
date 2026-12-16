@@ -146,6 +146,68 @@ TEST(Decimate, SixteenBitMillimetres)
     EXPECT_EQ(f.depth_mm, want);
 }
 
+TEST(Decimate, DepthBesideAStepIsDropped)
+{
+    DenseConfig cfg;
+    cfg.decimation = 1;
+    cfg.depth_edge = 0.03f;
+    const std::vector<float> d = {2.0f, 2.02f, 2.04f, 3.0f, 3.02f, 3.04f};
+    const DepthFrame f = decimate_depth_f32(d.data(), 6, 1, 6 * sizeof(float), kK, cfg);
+    const std::vector<std::uint16_t> want = {2000, 2020, 0, 0, 3020, 3040};
+    EXPECT_EQ(f.depth_mm, want);
+    EXPECT_EQ(f.valid, 4u);
+}
+
+TEST(Decimate, AStepInTheRowAboveOrBelowDropsADepth)
+{
+    DenseConfig cfg;
+    cfg.decimation = 1;
+    cfg.depth_edge = 0.03f;
+    const std::vector<std::uint16_t> d = {2000, 2000, 2000, 2010, 2500, 2010, 2020, 2020, 2020};
+    const DepthFrame f = decimate_depth_u16(d.data(), 3, 3, 3 * sizeof(std::uint16_t), kK, cfg);
+    const std::vector<std::uint16_t> want = {2000, 0, 2000, 0, 0, 0, 2020, 0, 2020};
+    EXPECT_EQ(f.depth_mm, want);
+}
+
+TEST(Decimate, AStepIsLookedForInTheSourcePictureNotBetweenKeptPixels)
+{
+    DenseConfig cfg;
+    cfg.decimation = 4;
+    cfg.depth_edge = 0.03f;
+    std::vector<float> d(8 * 4);
+    for (int v = 0; v < 4; ++v)
+        for (int u = 0; u < 8; ++u)
+            d[v * 8 + u] = u < 4 ? 2.0f : 3.0f;
+    const DepthFrame f = decimate_depth_f32(d.data(), 8, 4, 8 * sizeof(float), kK, cfg);
+    const std::vector<std::uint16_t> want = {2000, 3000};
+    EXPECT_EQ(f.depth_mm, want);
+}
+
+TEST(Decimate, AHoleBesideADepthIsNoStep)
+{
+    DenseConfig cfg;
+    cfg.decimation = 1;
+    cfg.depth_edge = 0.03f;
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const std::vector<float> d = {nan, 2.0f, 0.0f, 2.01f, 100.0f};
+    const DepthFrame f = decimate_depth_f32(d.data(), 5, 1, 5 * sizeof(float), kK, cfg);
+    const std::vector<std::uint16_t> want = {0, 2000, 0, 0, 0};
+    EXPECT_EQ(f.depth_mm, want);
+}
+
+TEST(Decimate, GroundSeenAtAShallowAngleIsKept)
+{
+    DenseConfig cfg;
+    cfg.decimation = 1;
+    cfg.depth_edge = 0.03f;
+    const float f_px = 363.0f, eye = 0.56f;
+    std::vector<float> d;
+    for (int v = 50; v < 400; ++v)
+        d.push_back(f_px * eye / static_cast<float>(v));
+    const DepthFrame f = decimate_depth_f32(d.data(), 1, static_cast<int>(d.size()), sizeof(float), kK, cfg);
+    EXPECT_EQ(f.valid, d.size());
+}
+
 TEST(Decimate, RespectsRowStepPadding)
 {
     DenseConfig cfg;
@@ -744,6 +806,32 @@ TEST(VoxelTable, MatchesUnorderedMapUnderRandomChurn)
     table.clear();
     EXPECT_TRUE(table.empty());
     EXPECT_EQ(table.find(5), nullptr);
+}
+
+TEST(DenseMap, ExtractBoxGivesHowWellEachPointIsPlacedAlongItsRay)
+{
+    DenseConfig cfg;
+    cfg.decimation = 4;
+    cfg.min_voxel_points = 1;
+    DenseMap m(cfg);
+    DepthFrame f = frameOf(flatDepth(4.0f), cfg);
+    f.fb = 44.0f;
+    ASSERT_TRUE(m.insert_keyframe(1, Pose::Identity(), f));
+    std::vector<float> xyz, precision;
+    const std::size_t n = m.extract_box(Eigen::Vector3f(-10.0f, -10.0f, 0.0f), Eigen::Vector3f(10.0f, 10.0f, 10.0f), xyz, &precision);
+    ASSERT_GT(n, 1000u);
+    ASSERT_EQ(precision.size(), n * 3);
+    std::size_t checked = 0;
+    for (std::size_t i = 0; i < n; ++i)
+    {
+        const float across = std::hypot(xyz[3 * i], xyz[3 * i + 1]) / 4.0f;
+        if (across < 0.2f)
+            continue;
+        const float sideways = 4.0f * 4.0f / 44.0f * across;
+        EXPECT_NEAR(1.0f / std::sqrt(precision[3 * i + 2]), sideways, 0.1f * sideways);
+        ++checked;
+    }
+    EXPECT_GT(checked, 500u);
 }
 
 TEST(DenseMap, ExtractBoxReturnsTheVoxelsWhoseCentreIsInside)

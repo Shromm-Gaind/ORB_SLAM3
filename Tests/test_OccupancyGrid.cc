@@ -516,6 +516,83 @@ TEST(DenseMapOccupancy, FollowsInsertAndRemove)
     EXPECT_EQ(m.occupancy()->num_blocks(), 0u);
 }
 
+namespace {
+
+// Whether the voxel a single pixel's depth lands in is given as occupied after `looks` scans of it.
+bool HeldAfter(float disparity_sd_px, float z, int looks, int min_hits)
+{
+    DenseConfig cfg;
+    cfg.disparity_sd_px = disparity_sd_px;
+    OccupancyGrid g(cfg);
+    DepthFrame f = singlePixel(480, 300, z);
+    f.fb = 44.0f;
+    for (int k = 0; k < looks; ++k)
+        g.apply(f, Pose::Identity(), +1);
+    std::vector<std::uint8_t> states;
+    g.box(Eigen::Vector3f(0.0f, 0.0f, z), 1, 1, 1, states, min_hits);
+    return states[0] == static_cast<std::uint8_t>(Occupancy::Occupied);
+}
+
+} // namespace
+
+TEST(OccupancyGridSure, AHitFromNearCountsWhole)
+{
+    EXPECT_TRUE(HeldAfter(0.2f, 2.0f, 3, 3));
+}
+
+TEST(OccupancyGridSure, HitsFromAfarCountByTheChanceTheyLieInTheVoxel)
+{
+    EXPECT_FALSE(HeldAfter(0.2f, 6.0f, 3, 3));
+    EXPECT_TRUE(HeldAfter(0.2f, 6.0f, 16, 3));
+}
+
+TEST(OccupancyGridSure, WithNoErrorGivenEveryHitCountsWhole)
+{
+    EXPECT_TRUE(HeldAfter(0.0f, 6.0f, 3, 3));
+}
+
+TEST(OccupancyGridSure, ALookThroughOutweighsHitsFromAfar)
+{
+    DenseConfig cfg;
+    cfg.disparity_sd_px = 0.2f;
+    cfg.occ_surface_margin = 0.0f;
+    cfg.occ_disparity_margin_px = 0.0f;
+    cfg.occ_ray_stride = 1;
+    for (const float sd: {0.0f, 0.2f})
+    {
+        cfg.disparity_sd_px = sd;
+        OccupancyGrid g(cfg);
+        DepthFrame far = singlePixel(480, 300, 6.0f);
+        far.fb = 44.0f;
+        g.apply(far, Pose::Identity(), +1);
+        DepthFrame past = singlePixel(480, 300, 3.0f);
+        past.fb = 44.0f;
+        g.apply(past, makePose(0.0f, 0.0f, 4.0f), +1);
+        EXPECT_EQ(g.query(Eigen::Vector3f(0.0f, 0.0f, 6.0f)) == Occupancy::Occupied, sd == 0.0f);
+    }
+}
+
+TEST(OccupancyGridSure, RemovingAScanLeavesTheGridAsItWas)
+{
+    DenseConfig cfg;
+    cfg.decimation = 8;
+    cfg.disparity_sd_px = 0.2f;
+    OccupancyGrid g(cfg);
+    DepthFrame a = frameOf(wavyDepth(5), cfg), b = frameOf(wavyDepth(6), cfg);
+    a.fb = b.fb = 44.0f;
+    g.apply(a, makePose(0.1f, 0.0f, 0.0f), +1);
+    std::vector<float> before, after;
+    g.extract(Occupancy::Occupied, before);
+    g.apply(b, makePose(0.3f, 0.1f, 0.2f, 10.0f), +1);
+    g.apply(b, makePose(0.3f, 0.1f, 0.2f, 10.0f), -1);
+    g.extract(Occupancy::Occupied, after);
+    std::sort(before.begin(), before.end());
+    std::sort(after.begin(), after.end());
+    EXPECT_EQ(before, after);
+    g.apply(a, makePose(0.1f, 0.0f, 0.0f), -1);
+    EXPECT_EQ(g.num_blocks(), 0u);
+}
+
 TEST(DenseMapOccupancy, PoseCorrectionEqualsFreshIntegration)
 {
     DenseConfig cfg = occConfig();

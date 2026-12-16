@@ -62,11 +62,13 @@ inline void unpack_key(std::uint64_t key, int& ix, int& iy, int& iz)
     iz = static_cast<int>(key & mask) - kIndexBias;
 }
 
-// Shared decimation loop. `to_mm` maps one source sample to millimetres,
-// returning 0 for an invalid or out-of-range sample.
-template <typename T, typename ToMm>
+// Shared decimation loop. `metres` maps one source sample to metres,
+// returning 0 for an invalid one. A sample is kept inside [lo, hi] and,
+// with edge > 0, only where no valid pixel beside it in the source image
+// differs from it by more than that share of its depth.
+template <typename T, typename Metres>
 DepthFrame decimate(const T* data, int width, int height, std::size_t row_step_bytes, const Intrinsics& K,
-                    int decimation, ToMm to_mm)
+                    int decimation, float lo, float hi, float edge, Metres metres)
 {
     DepthFrame f;
     f.K = K;
@@ -85,18 +87,35 @@ DepthFrame decimate(const T* data, int width, int height, std::size_t row_step_b
     f.depth_mm.assign(static_cast<std::size_t>(f.width) * f.height, 0);
 
     const auto* base = reinterpret_cast<const unsigned char*>(data);
+    // memcpy-free row access: rows are T-aligned in every image
+    // container this is fed from (cv::Mat, std::vector).
+    const auto row_at = [base, row_step_bytes](int v) {
+        return reinterpret_cast<const T*>(base + static_cast<std::size_t>(v) * row_step_bytes);
+    };
     for (int r = 0; r < f.height; ++r)
     {
         const int v = f.offset + r * f.stride;
-        // memcpy-free row access: rows are T-aligned in every image
-        // container this is fed from (cv::Mat, std::vector).
-        const T* row = reinterpret_cast<const T*>(base + static_cast<std::size_t>(v) * row_step_bytes);
+        const T* row = row_at(v);
+        const T* above = v > 0 ? row_at(v - 1) : nullptr;
+        const T* below = v + 1 < height ? row_at(v + 1) : nullptr;
         std::uint16_t* out = &f.depth_mm[static_cast<std::size_t>(r) * f.width];
         for (int c = 0; c < f.width; ++c)
         {
-            const std::uint16_t mm = to_mm(row[f.offset + c * f.stride]);
-            out[c] = mm;
-            f.valid += (mm != 0);
+            const int u = f.offset + c * f.stride;
+            const float d = metres(row[u]);
+            // The comparison is written so that NaN fails it.
+            if (!(d >= lo && d <= hi))
+                continue;
+            if (edge > 0.0f)
+            {
+                const float most = edge * d;
+                const auto steps = [&](float other) { return other > 0.0f && std::abs(other - d) > most; };
+                if ((u > 0 && steps(metres(row[u - 1]))) || (u + 1 < width && steps(metres(row[u + 1])))
+                    || (above && steps(metres(above[u]))) || (below && steps(metres(below[u]))))
+                    continue;
+            }
+            out[c] = static_cast<std::uint16_t>(std::lround(d * 1000.0f));
+            f.valid += 1;
         }
     }
     return f;
@@ -105,36 +124,34 @@ DepthFrame decimate(const T* data, int width, int height, std::size_t row_step_b
 } // namespace
 
 DepthFrame decimate_depth_f32(const float* data, int width, int height, std::size_t row_step_bytes,
-                              const Intrinsics& K, int decimation, float min_depth_m, float max_depth_m)
+                              const Intrinsics& K, int decimation, float min_depth_m, float max_depth_m, float edge)
 {
-    const float lo = std::max(min_depth_m, 0.001f);
-    const float hi = std::min(max_depth_m, kMaxStorableDepthM);
-    return decimate(data, width, height, row_step_bytes, K, decimation, [lo, hi](float d) -> std::uint16_t {
-        // The comparison is written so that NaN fails it.
-        if (!(d >= lo && d <= hi))
-            return 0;
-        return static_cast<std::uint16_t>(std::lround(d * 1000.0f));
-    });
+    return decimate(data, width, height, row_step_bytes, K, decimation, std::max(min_depth_m, 0.001f),
+                    std::min(max_depth_m, kMaxStorableDepthM), edge,
+                    [](float d) { return std::isfinite(d) && d > 0.0f ? d : 0.0f; });
 }
 
 DepthFrame decimate_depth_u16(const std::uint16_t* data, int width, int height, std::size_t row_step_bytes,
-                              const Intrinsics& K, int decimation, float min_depth_m, float max_depth_m)
+                              const Intrinsics& K, int decimation, float min_depth_m, float max_depth_m, float edge)
 {
-    const float lo = std::max(min_depth_m, 0.001f) * 1000.0f;
-    const float hi = std::min(max_depth_m, kMaxStorableDepthM) * 1000.0f;
-    return decimate(data, width, height, row_step_bytes, K, decimation, [lo, hi](std::uint16_t mm) -> std::uint16_t {
-        const float d = static_cast<float>(mm);
-        return (d >= lo && d <= hi) ? mm : std::uint16_t{0};
-    });
+    return decimate(data, width, height, row_step_bytes, K, decimation, std::max(min_depth_m, 0.001f),
+                    std::min(max_depth_m, kMaxStorableDepthM), edge,
+                    [](std::uint16_t mm) { return static_cast<float>(mm) * 0.001f; });
 }
 
 DepthFrame decimate_depth_f32(const float* data, int width, int height, std::size_t row_step_bytes,
                               const Intrinsics& K, const DenseConfig& cfg)
-{ return decimate_depth_f32(data, width, height, row_step_bytes, K, cfg.decimation, cfg.min_depth_m, cfg.max_depth_m); }
+{
+    return decimate_depth_f32(data, width, height, row_step_bytes, K, cfg.decimation, cfg.min_depth_m,
+                              cfg.max_depth_m, cfg.depth_edge);
+}
 
 DepthFrame decimate_depth_u16(const std::uint16_t* data, int width, int height, std::size_t row_step_bytes,
                               const Intrinsics& K, const DenseConfig& cfg)
-{ return decimate_depth_u16(data, width, height, row_step_bytes, K, cfg.decimation, cfg.min_depth_m, cfg.max_depth_m); }
+{
+    return decimate_depth_u16(data, width, height, row_step_bytes, K, cfg.decimation, cfg.min_depth_m,
+                              cfg.max_depth_m, cfg.depth_edge);
+}
 
 DenseMap::DenseMap(const DenseConfig& cfg)
     : cfg_(cfg), inv_voxel_(1.0f / std::max(cfg.voxel_size_m, 1e-4f)),
@@ -290,11 +307,13 @@ void DenseMap::apply_scan(const DepthFrame& f, const Pose& Tws, int sign)
 
             // The point's height is wrong by the depth's error times the ray's
             // climb, and by the pixel's own extent at that range.
-            float depth_precision = 0.0f;
+            float depth_precision = 0.0f, sideways_precision = 0.0f;
             if (weighted)
             {
                 const float per_pixel = z * z / f.fb * std::max(std::fabs(ray.z()), 1.0e-3f);
                 depth_precision = 1.0f / (per_pixel * per_pixel);
+                const float sideways = z * z / f.fb * std::max(std::hypot(ray.x(), ray.y()), 1.0e-3f);
+                sideways_precision = 1.0f / (sideways * sideways);
             }
             const float pixel = z * static_cast<float>(f.stride) / f.K.fy;
             const float pixel_precision = 12.0f / (pixel * pixel);
@@ -304,6 +323,7 @@ void DenseMap::apply_scan(const DepthFrame& f, const Pose& Tws, int sign)
                 Voxel& vx = voxels_[key];
                 vx.depth_precision += depth_precision;
                 vx.pixel_precision += pixel_precision;
+                vx.sideways_precision += sideways_precision;
                 vx.sx += w * ox;
                 vx.sy += w * oy;
                 vx.sz += w * oz;
@@ -323,6 +343,7 @@ void DenseMap::apply_scan(const DepthFrame& f, const Pose& Tws, int sign)
                 }
                 vx.depth_precision = std::max(0.0f, vx.depth_precision - depth_precision);
                 vx.pixel_precision = std::max(0.0f, vx.pixel_precision - pixel_precision);
+                vx.sideways_precision = std::max(0.0f, vx.sideways_precision - sideways_precision);
                 vx.sx -= w * ox;
                 vx.sy -= w * oy;
                 vx.sz -= w * oz;
@@ -593,6 +614,7 @@ std::size_t DenseMap::extract_box(const Eigen::Vector3f& lo, const Eigen::Vector
         {
             precision->push_back(vx.depth_precision / static_cast<float>(vx.n));
             precision->push_back(vx.pixel_precision / static_cast<float>(vx.n));
+            precision->push_back(vx.sideways_precision / static_cast<float>(vx.n));
         }
     });
     return xyz.size() / 3;

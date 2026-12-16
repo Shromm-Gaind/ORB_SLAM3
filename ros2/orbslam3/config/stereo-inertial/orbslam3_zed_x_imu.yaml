@@ -196,10 +196,18 @@ DenseMapping.rangeWeighting: 1        # weight points by stereo depth accuracy, 
 DenseMapping.motionCompensation: 1    # move sensor 2's image by the tracked motion between its
                                       # exposure and the keyframe's (the two pairs are not synchronised)
 DenseMapping.sensor1.minDepth: 0.2
-# Depth is taken only as far as a quarter pixel of disparity is under 0.4 m of it (z^2 / fb): the
-# far pair to 8 m, the near pair to 5.5 m. Beyond that a trunk's hits strew a metre along their
-# rays, and a planner's map of them shuts the gaps between the trees.
+# The far pair's depth is taken to 8 m and the near pair's to 5.5 m. How far each then counts in
+# the ground's map is not set here: a point is in it only when its error along its ray leaves it
+# more likely in its own column than not (DenseMapping.disparitySd, the bridge's --map-placed).
 DenseMapping.sensor1.maxDepth: 8.0
+# What the rig's neural depth is out by, one standard deviation in pixels of disparity: measured on
+# its walk of 2026-12-15, far looks at a garden bed against the bed as seen from under 3 m. A hit
+# counts in the occupancy grid, and a point in the ground's map, by the chance that it lies where
+# it was put with that error; to be measured again when the depth mode or the pictures' size changes.
+DenseMapping.disparitySd: 0.2
+# A depth where a pixel beside it is more than this share of it nearer or farther is left out: it
+# lies between a thing's edge and what is behind it (0 = all are taken).
+DenseMapping.depthEdge: 0.03
 # Sensor 2 = stereo_near: 50 mm baseline, mounted 3.5 cm right of and 7 cm below
 # stereo_far's left eye, pitched 20 deg down.
 DenseMapping.sensor2.baseline: 0.0498416

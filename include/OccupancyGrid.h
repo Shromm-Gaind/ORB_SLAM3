@@ -35,6 +35,10 @@
 //
 //     L = hits * l_hit + misses * l_miss,   clamped to [l_min, l_max]
 //
+// A hit counts by the chance that it lies in the voxel it was put in
+// (DenseConfig::disparity_sd_px), in 256ths, so that it too is an integer;
+// min_hits below is asked of the hits so counted, to the nearest whole one.
+//
 // is evaluated when the grid is read. Integer counts add and subtract
 // exactly, so add(scan, pose) followed by remove(scan, pose) leaves the
 // grid exactly as it was.
@@ -97,7 +101,7 @@ public:
     // voxel that fewer scans than that have hit is given as Free: a stereo
     // depth far off strews single hits along its ray, and what a planner
     // may not drive through is what several looks agree on.
-    // With `counts`, each voxel's hits and misses as well, two to a voxel
+    // With `counts`, each voxel's hits (so counted, to the nearest whole one) and misses as well, two to a voxel
     // in the same order.
     void box(const Eigen::Vector3f& lo, int nx, int ny, int nz, std::vector<std::uint8_t>& states,
              int min_hits = 1, std::vector<std::uint16_t>* counts = nullptr) const;
@@ -126,10 +130,12 @@ private:
     static constexpr int kBlockBits = 3;
     static constexpr int kBlockSide = 1 << kBlockBits; // 8
     static constexpr int kBlockCells = kBlockSide * kBlockSide * kBlockSide;
+    static constexpr std::uint32_t kWhole = 256;
 
     struct Cell {
         std::uint16_t hits = 0;
         std::uint16_t misses = 0;
+        std::uint32_t sure = 0; // the hits, each by the chance it lies in this voxel, in 256ths
         std::uint32_t stamp = 0; // id of the last apply() that voted on this cell
     };
     struct Block {
@@ -137,7 +143,7 @@ private:
         std::uint32_t observed = 0; // cells with hits + misses > 0
     };
 
-    void vote(int ix, int iy, int iz, bool hit, int sign);
+    void vote(int ix, int iy, int iz, bool hit, int sign, std::uint32_t sure = kWhole);
     const Cell* find_cell(int ix, int iy, int iz) const;
     Occupancy classify(const Cell& c) const;
     float log_odds(const Cell& c) const;
@@ -148,6 +154,7 @@ private:
     float l_hit_, l_miss_, l_min_, l_max_, l_occ_;
     float surface_margin_;      // voxels
     float disparity_margin_px_;
+    float disparity_sd_px_;
 
     std::unordered_map<std::uint64_t, Block> blocks_;
     std::uint32_t op_id_ = 0;

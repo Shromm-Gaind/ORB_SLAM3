@@ -128,6 +128,8 @@ public:
     void SetIniertialBA2();
     bool GetIniertialBA1();
     bool GetIniertialBA2();
+    void SetInertialTurned();
+    bool GetInertialTurned();
 
     void PrintEssentialGraph();
     bool CheckEssentialGraph();
@@ -202,6 +204,7 @@ protected:
     bool mbIsInertial;
     bool mbIMU_BA1;
     bool mbIMU_BA2;
+    bool mbIMU_Turned = false;
 
     // Mutex
     std::mutex mMutexMap;

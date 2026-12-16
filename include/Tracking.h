@@ -152,6 +152,12 @@ public:
     };
 
     eTrackingState mState;
+
+    // The accelerometer bias prior the second inertial correction keeps (IMU.SecondCorrectionAccPrior).
+    float mSecondCorrectionAccPrior = 0.0f;
+    // The inertial correction is made once more when the heading has turned this far from where
+    // the second one was made, degrees (IMU.TurnCorrectionDeg); 0 makes no third.
+    float mTurnCorrectionDeg = 0.0f;
     eTrackingState mLastProcessedState;
 
     // Input sensor

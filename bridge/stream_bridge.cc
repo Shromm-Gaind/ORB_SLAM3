@@ -97,7 +97,10 @@ struct Options {
     int map_min_hits = 3;
     double map_reach_m = 0.8;
     double map_overhead_m = 1.0;
-    double map_disparity_sd = 0.5;
+    double map_farther = 1.5;
+    double map_joined = 0.6;
+    double map_placed = 0.5;
+    double map_disparity_sd = 0.0;
     double map_fine_m = 0.1;
     double map_after_m = 2.0;
     double map_settle_s = 3.0;
@@ -132,11 +135,18 @@ void Usage()
                  "                       vehicle's footprint spans (0.8)\n"
                  "  --map-overhead-m m   what stands in a column is looked for no higher than this above the ground: the\n"
                  "                       vehicle's height (1.0)\n"
-                 "  --map-disparity-sd px  the stereo matcher's disparity error, one standard deviation (0.5)\n"
+                 "  --map-farther x      what stands in a column is taken from the points seen from no more than this many\n"
+                 "                       times as far as its nearest-seen one; 0 for every point (1.5)\n"
+                 "  --map-joined x       the ground begins as what the vehicle has stood on and what joins that with no step\n"
+                 "                       steeper than this, rise over run; 0 for under most of what is about each column (0.6)\n"
+                 "  --map-disparity-sd px  the depth's disparity error, one standard deviation (the settings' DenseMapping.disparitySd,\n"
+                 "                       0.5 without one)\n"
+                 "  --map-placed p       a point is taken only when, with that error along its ray, the chance it lies in the\n"
+                 "                       column it was put in is this or more; 0 for every point (0.5)\n"
                  "  --window-log         with --log-dir, write windows.bin: each map window sent, its columns' occupied\n"
                  "                       levels as sent and as every hit has them (bridge/README.md)\n"
                  "  --cloud-log          with --log-dir, write cloud.bin: each finer window's points of the dense cloud, and how well\n"
-                 "                       each fixes its height\n"
+                 "                       each fixes its height and its place along its ray (six floats a point)\n"
                  "  --scan-log           with --log-dir and --counts-log, write scans.bin: every depth scan as the map takes\n"
                  "                       it or gives it back, with each counted window's time between them\n"
                  "  --counts-log         with --log-dir, write counts.bin: each finer window's voxels, how many keyframes\n"
@@ -214,6 +224,9 @@ bool Parse(int argc, char** argv, Options& o)
         else if (a == "--map-min-hits") { std::string v; if (!value(v)) return false; o.map_min_hits = std::atoi(v.c_str()); }
         else if (a == "--map-reach-m") { std::string v; if (!value(v)) return false; o.map_reach_m = std::atof(v.c_str()); }
         else if (a == "--map-overhead-m") { std::string v; if (!value(v)) return false; o.map_overhead_m = std::atof(v.c_str()); }
+        else if (a == "--map-farther") { std::string v; if (!value(v)) return false; o.map_farther = std::atof(v.c_str()); }
+        else if (a == "--map-joined") { std::string v; if (!value(v)) return false; o.map_joined = std::atof(v.c_str()); }
+        else if (a == "--map-placed") { std::string v; if (!value(v)) return false; o.map_placed = std::atof(v.c_str()); }
         else if (a == "--map-disparity-sd") { std::string v; if (!value(v)) return false; o.map_disparity_sd = std::atof(v.c_str()); }
         else if (a == "--map-after-m") { std::string v; if (!value(v)) return false; o.map_after_m = std::atof(v.c_str()); }
         else if (a == "--map-settle-s") { std::string v; if (!value(v)) return false; o.map_settle_s = std::atof(v.c_str()); }
@@ -971,6 +984,9 @@ void SendWindows(double hz, int minHits, float fine, dense_mapping::SurfaceOptio
     std::vector<std::uint8_t> states, histogram(static_cast<std::size_t>(kColumns) * kColumns * bins);
     std::vector<std::uint16_t> points(static_cast<std::size_t>(kColumns) * kColumns);
     std::vector<float> cloud;
+    std::vector<Eigen::Vector3f> driven;
+    std::uint32_t drivenEpoch = 0;
+    constexpr std::size_t kMostDriven = 4000;
     std::vector<std::uint8_t> datagram;
     std::uint32_t seq = 0;
     std::uint64_t sent = 0;
@@ -990,6 +1006,13 @@ void SendWindows(double hz, int minHits, float fine, dense_mapping::SurfaceOptio
             h.sim_time_ns = latest.sim_time_ns;
             h.epoch = latest.epoch;
         }
+        if (h.epoch != drivenEpoch)
+            driven.clear();
+        drivenEpoch = h.epoch;
+        if (driven.empty() || (driven.back() - at).norm() > 0.5f * fine)
+            driven.push_back(at);
+        if (driven.size() > kMostDriven)
+            driven.erase(driven.begin(), driven.begin() + static_cast<std::ptrdiff_t>(driven.size() - kMostDriven));
         sent = h.sim_time_ns;
         next = std::chrono::steady_clock::now() + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                                                       std::chrono::duration<double>(1.0 / hz));
@@ -1029,20 +1052,21 @@ void SendWindows(double hz, int minHits, float fine, dense_mapping::SurfaceOptio
             }
             const bool clouding = cloudLog.is_open() && cell != kCoarse;
             dense->GetCloudInBox(origin, top, cloud, &precision);
-            surface.fit(origin, cell, kColumns, kLevels * level, cloud, precision, states, voxels, kLevels, level, surfaceOptions);
-            surface.stand(overhead, dense->GetVoxelSize());
+            surface.fit(origin, cell, kColumns, kLevels * level, cloud, precision, states, voxels, kLevels, level, surfaceOptions, driven);
+            surface.stand(overhead, dense->GetVoxelSize(), surfaceOptions.farther);
             if (clouding)
             {
                 const std::uint32_t sizes[2] = {h.epoch, static_cast<std::uint32_t>(cloud.size() / 3)};
                 const float where[7] = {origin.x(), origin.y(), origin.z(), cell, at.x(), at.y(), at.z()};
-                record.resize(static_cast<std::size_t>(sizes[1]) * 5);
+                record.resize(static_cast<std::size_t>(sizes[1]) * 6);
                 for (std::size_t n = 0; n < sizes[1]; ++n)
                 {
-                    record[n * 5] = cloud[n * 3];
-                    record[n * 5 + 1] = cloud[n * 3 + 1];
-                    record[n * 5 + 2] = cloud[n * 3 + 2];
-                    record[n * 5 + 3] = precision[n * 2];
-                    record[n * 5 + 4] = precision[n * 2 + 1];
+                    record[n * 6] = cloud[n * 3];
+                    record[n * 6 + 1] = cloud[n * 3 + 1];
+                    record[n * 6 + 2] = cloud[n * 3 + 2];
+                    record[n * 6 + 3] = precision[n * 3];
+                    record[n * 6 + 4] = precision[n * 3 + 1];
+                    record[n * 6 + 5] = precision[n * 3 + 2];
                 }
                 cloudLog.write(reinterpret_cast<const char*>(&h.sim_time_ns), sizeof(h.sim_time_ns));
                 cloudLog.write(reinterpret_cast<const char*>(sizes), sizeof(sizes));
@@ -1325,7 +1349,11 @@ int main(int argc, char** argv)
     {
         dense_mapping::SurfaceOptions surfaceOptions;
         surfaceOptions.reach_m = static_cast<float>(options.map_reach_m);
-        surfaceOptions.disparity_sd_px = static_cast<float>(options.map_disparity_sd);
+        surfaceOptions.disparity_sd_px = options.map_disparity_sd > 0.0 ? static_cast<float>(options.map_disparity_sd)
+                                         : dense->GetConfig().disparity_sd_px > 0.0f ? dense->GetConfig().disparity_sd_px : 0.5f;
+        surfaceOptions.farther = static_cast<float>(options.map_farther);
+        surfaceOptions.joined = static_cast<float>(options.map_joined);
+        surfaceOptions.placed = static_cast<float>(options.map_placed);
         windows = std::thread(SendWindows, options.map_hz, options.map_min_hits, static_cast<float>(options.map_fine_m), surfaceOptions,
                               static_cast<float>(options.map_overhead_m), dense, std::ref(latest), outFd, outInfo,
                               options.window_log && !options.log_dir.empty() ? options.log_dir + "/windows.bin" : std::string(),
@@ -1423,7 +1451,7 @@ int main(int argc, char** argv)
             pose.keyframes = static_cast<std::uint32_t>(map->KeyFramesInMap());
             const bool tracking = pose.state == ORB_SLAM3::Tracking::OK || pose.state == ORB_SLAM3::Tracking::OK_KLT;
             const bool initialised = options.inertial && map->isImuInitialized();
-            const int corrections = initialised ? int(map->GetIniertialBA1()) + int(map->GetIniertialBA2()) : 0;
+            const int corrections = initialised ? int(map->GetIniertialBA1()) + int(map->GetIniertialBA2()) + int(map->GetInertialTurned()) : 0;
             if (tracking && (!begun || map->GetId() != mapId || map->GetInitKFid() != originKf ||
                              initialised != imuInitialised || corrections != imuCorrections))
             {

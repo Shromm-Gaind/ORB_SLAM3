@@ -58,6 +58,19 @@ struct DenseConfig {
     int decimation = 4;          // keep one depth pixel in every N x N block
     float min_depth_m = 0.2f;    // depths outside [min, max] are dropped
     float max_depth_m = 8.0f;
+    // Where one thing ends in the picture and what is behind it begins, a
+    // depth lies between the two, on neither. A pixel is dropped when a
+    // pixel beside it differs by more than this share of its depth; level
+    // ground from half a metre up steps 0.03 at 6 m. 0 = off.
+    float depth_edge = 0.0f;
+    // What the depth is out by, one standard deviation in pixels of disparity,
+    // as measured on the sensor (far looks against the same surface seen from
+    // near). With it and a sensor's baseline a hit counts in the occupancy
+    // grid by the chance that it lies in the voxel it was put in, where
+    // without it every hit counts whole: at 6 m a quarter of one for a pair
+    // 12 cm apart, and what far looks strew along their rays no longer
+    // outweighs the nearer looks that saw through it. 0 = every hit whole.
+    float disparity_sd_px = 0.0f;
 
     // ---- Voxel grid ----
     float voxel_size_m = 0.05f;
@@ -210,12 +223,14 @@ DepthFrame decimate_depth_f32(const float* data, int width, int height, std::siz
 DepthFrame decimate_depth_u16(const std::uint16_t* data, int width, int height, std::size_t row_step_bytes,
                               const Intrinsics& K, const DenseConfig& cfg);
 
-// As above, with the decimation and depth range given directly (used when
-// each sensor has its own range).
+// As above, with the decimation, depth range and DenseConfig::depth_edge
+// given directly (used when each sensor has its own range).
 DepthFrame decimate_depth_f32(const float* data, int width, int height, std::size_t row_step_bytes,
-                              const Intrinsics& K, int decimation, float min_depth_m, float max_depth_m);
+                              const Intrinsics& K, int decimation, float min_depth_m, float max_depth_m,
+                              float edge = 0.0f);
 DepthFrame decimate_depth_u16(const std::uint16_t* data, int width, int height, std::size_t row_step_bytes,
-                              const Intrinsics& K, int decimation, float min_depth_m, float max_depth_m);
+                              const Intrinsics& K, int decimation, float min_depth_m, float max_depth_m,
+                              float edge = 0.0f);
 
 class OccupancyGrid;
 
@@ -278,10 +293,11 @@ public:
     // As extract_points, but only the voxels whose centre lies in the box
     // lo <= p < hi (world coordinates). Walks the whole table, comparing
     // voxel indices: its cost follows the map's size, not the box's.
-    // With `precision`, two numbers a point: the 1/variance (1/m^2) of its
+    // With `precision`, three numbers a point: the 1/variance (1/m^2) of its
     // height from the depth of the points in the voxel, for a disparity error
-    // of one pixel, and from the extent of the pixels they were seen in, each
-    // the mean over those points. Looks at one thing share their errors (the
+    // of one pixel, and from the extent of the pixels they were seen in; and
+    // of where it lies over the ground, along the rays it was seen by, from
+    // that depth (0 with no baseline). Each is the mean over those points. Looks at one thing share their errors (the
     // matcher's bias at that range, the keyframes' poses), so that many of
     // them fix a height no better than one.
     std::size_t extract_box(const Eigen::Vector3f& lo, const Eigen::Vector3f& hi, std::vector<float>& xyz,

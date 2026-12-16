@@ -439,6 +439,14 @@ namespace ORB_SLAM3 {
         if(!found)
             keyframeGapStill_ = 0.5f;
 
+        secondCorrectionAccPrior_ = readParameter<float>(fSettings,"IMU.SecondCorrectionAccPrior",found,false);
+        if(!found)
+            secondCorrectionAccPrior_ = 0.0f;
+
+        turnCorrectionDeg_ = readParameter<float>(fSettings,"IMU.TurnCorrectionDeg",found,false);
+        if(!found)
+            turnCorrectionDeg_ = 0.0f;
+
         readParameter<int>(fSettings,"IMU.fastInit",found,false);
         if(found){
             fastInit_ = readParameter<int>(fSettings,"IMU.fastInit",found,false) != 0;

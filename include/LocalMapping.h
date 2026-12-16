@@ -190,6 +190,9 @@ protected:
 
     float mTinit;
 
+    Map* mpTurnMap = nullptr;
+    Eigen::Matrix3f mTurnFrom = Eigen::Matrix3f::Identity();
+
     int countRefinement;
 
     //DEBUG

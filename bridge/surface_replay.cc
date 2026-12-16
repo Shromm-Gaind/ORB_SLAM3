@@ -90,6 +90,8 @@ int main(int argc, char** argv)
         if (name == "min-hits") minHits = static_cast<int>(value);
         else if (name == "reach") options.reach_m = value;
         else if (name == "disparity-sd") options.disparity_sd_px = value;
+        else if (name == "farther") options.farther = value;
+        else if (name == "placed") options.placed = value;
         else if (name == "rounds") options.rounds = static_cast<int>(value);
         else if (name == "threads") options.threads = static_cast<int>(value);
         else if (name == "overhead") overhead = value;
@@ -150,7 +152,7 @@ int main(int argc, char** argv)
                             cloud, &precision);
             const auto began = std::chrono::steady_clock::now();
             surface.fit(origin, w.level, side, height, cloud, precision, states, side, static_cast<int>(w.levels), w.level, options);
-            surface.stand(overhead, cfg.voxel_size_m);
+            surface.stand(overhead, cfg.voxel_size_m, options.farther);
             fit_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
             const std::uint32_t sizes[2] = {w.epoch, w.side};
             const float where[7] = {w.origin[0], w.origin[1], w.origin[2], w.level, height, surface.roughness(), surface.share()};

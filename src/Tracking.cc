@@ -679,6 +679,8 @@ void Tracking::newParameterLoader(Settings *settings) {
     Sophus::SE3f Tbc = settings->Tbc();
     mInsertKFsLost = settings->insertKFsWhenLost();
     mKeyframeGapStill = settings->keyframeGapStill();
+    mSecondCorrectionAccPrior = settings->secondCorrectionAccPrior();
+    mTurnCorrectionDeg = settings->turnCorrectionDeg();
     mFastInit = settings->fastInit();
     mImuFreq = settings->imuFrequency();
     mImuPer = 0.001; //1.0 / (double) mImuFreq;     //TODO: ESTO ESTA BIEN?

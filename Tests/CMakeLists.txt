@@ -244,6 +244,14 @@ if(Eigen3_FOUND)
     target_link_libraries(test_OccupancyGrid PRIVATE ${HYBRID_GTEST_LIBS} Eigen3::Eigen)
     add_test(NAME OccupancyGrid COMMAND test_OccupancyGrid)
 
+    find_package(Threads REQUIRED)
+    add_executable(test_GroundSurface
+        test_GroundSurface.cc
+        ${HYBRID_MODULE_DIR}/src/GroundSurface.cc)
+    target_include_directories(test_GroundSurface PRIVATE ${HYBRID_MODULE_DIR}/include)
+    target_link_libraries(test_GroundSurface PRIVATE ${HYBRID_GTEST_LIBS} Eigen3::Eigen Threads::Threads)
+    add_test(NAME GroundSurface COMMAND test_GroundSurface)
+
     add_executable(test_DenseFusion
         test_DenseFusion.cc
         ${HYBRID_MODULE_DIR}/src/DenseMap.cc

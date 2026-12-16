@@ -237,7 +237,7 @@ void LocalMapping::Run()
                                 if (mbMonocular)
                                     InitializeIMU(0.f, 0.f, true);
                                 else
-                                    InitializeIMU(0.f, 0.f, true);
+                                    InitializeIMU(0.f, mpTracker->mSecondCorrectionAccPrior, true);
 
                                 if (Verbose::on) cout << "end VIBA 2" << endl;
                             }
@@ -253,6 +253,28 @@ void LocalMapping::Run()
                                 (mTinit>75.0f && mTinit<75.5f))){
                             if (mbMonocular)
                                 ScaleRefinement();
+                        }
+                    }
+                }
+
+                if (mbInertial && !mbMonocular && mpTracker->mTurnCorrectionDeg>0.f)
+                {
+                    Map* pMap = mpCurrentKeyFrame->GetMap();
+                    if(pMap->isImuInitialized() && pMap->GetIniertialBA2() && !pMap->GetInertialTurned() && mpTracker->mState==Tracking::OK)
+                    {
+                        const Eigen::Matrix3f Rwb = mpCurrentKeyFrame->GetImuRotation();
+                        if(mpTurnMap!=pMap)
+                        {
+                            mpTurnMap = pMap;
+                            mTurnFrom = Rwb;
+                        }
+                        const float turned = std::abs(Sophus::SO3f(Rwb*mTurnFrom.transpose()).log().z())*180.f/3.14159265f;
+                        if(turned>mpTracker->mTurnCorrectionDeg)
+                        {
+                            const std::chrono::steady_clock::time_point began = std::chrono::steady_clock::now();
+                            pMap->SetInertialTurned();
+                            InitializeIMU(0.f, mpTracker->mSecondCorrectionAccPrior, true);
+                            if (Verbose::on) cout << "turned VIBA at KF " << mpCurrentKeyFrame->mnId << " with " << mpAtlas->KeyFramesInMap() << " keyframes, " << std::chrono::duration<double>(std::chrono::steady_clock::now()-began).count() << " s" << endl;
                         }
                     }
                 }
