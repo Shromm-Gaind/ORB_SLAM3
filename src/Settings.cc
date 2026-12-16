@@ -589,6 +589,9 @@ namespace ORB_SLAM3 {
                                     newImSize_, CV_32F, M1l_, M2l_);
         cv::initUndistortRectifyMap(K2, camera2DistortionCoef(), R_r2_u2, P2.rowRange(0, 3).colRange(0, 3),
                                     newImSize_, CV_32F, M1r_, M2r_);
+        // In fixed point, which is what remap works in: converted once here, not for every picture.
+        cv::convertMaps(M1l_, M2l_, M1l_, M2l_, CV_16SC2);
+        cv::convertMaps(M1r_, M2r_, M1r_, M2r_, CV_16SC2);
 
         //Update calibration
         calibration1_->setParameter(P1.at<double>(0,0), 0);

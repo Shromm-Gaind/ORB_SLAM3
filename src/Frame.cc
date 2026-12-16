@@ -852,7 +852,8 @@ void Frame::ComputeStereoMatches()
     vector<pair<int, int> > vDistIdx;
     vDistIdx.reserve(N);
 
-    for(int iL=0; iL<N; iL++)
+    // The left keypoints matched in parts side by side: each is matched on its own.
+    const auto match = [&](int iL, vector<pair<int,int> > &vFound)
     {
         const cv::KeyPoint &kpL = mvKeys[iL];
         const int &levelL = kpL.octave;
@@ -862,13 +863,13 @@ void Frame::ComputeStereoMatches()
         const vector<size_t> &vCandidates = vRowIndices[vL];
 
         if(vCandidates.empty())
-            continue;
+            return;
 
         const float minU = uL-maxD;
         const float maxU = uL-minD;
 
         if(maxU<0)
-            continue;
+            return;
 
         int bestDist = ORBmatcher::TH_HIGH;
         size_t bestIdxR = 0;
@@ -922,7 +923,7 @@ void Frame::ComputeStereoMatches()
             const float iniu = scaleduR0+L-w;
             const float endu = scaleduR0+L+w+1;
             if(iniu<0 || endu >= mpORBextractorRight->mvImagePyramid[kpL.octave].cols)
-                continue;
+                return;
 
             for(int incR=-L; incR<=+L; incR++)
             {
@@ -939,7 +940,7 @@ void Frame::ComputeStereoMatches()
             }
 
             if(bestincR==-L || bestincR==L)
-                continue;
+                return;
 
             // Sub-pixel match (Parabola fitting)
             const float dist1 = vDists[L+bestincR-1];
@@ -949,7 +950,7 @@ void Frame::ComputeStereoMatches()
             const float deltaR = (dist1-dist3)/(2.0f*(dist1+dist3-2.0f*dist2));
 
             if(deltaR<-1 || deltaR>1)
-                continue;
+                return;
 
             // Re-scaled coordinate
             float bestuR = mvScaleFactors[kpL.octave]*((float)scaleduR0+(float)bestincR+deltaR);
@@ -965,10 +966,27 @@ void Frame::ComputeStereoMatches()
                 }
                 mvDepth[iL]=mbf/disparity;
                 mvuRight[iL] = bestuR;
-                vDistIdx.push_back(pair<int,int>(bestDist,iL));
+                vFound.push_back(pair<int,int>(bestDist,iL));
             }
         }
-    }
+    };
+    const int nParts = max(1, min((int)thread::hardware_concurrency()/2, N/64));
+    vector<vector<pair<int,int> > > vPartFound(nParts);
+    const auto part = [&](int p)
+    {
+        for(int iL=p*N/nParts, iEnd=(p+1)*N/nParts; iL<iEnd; iL++)
+            match(iL, vPartFound[p]);
+    };
+    vector<thread> vParts;
+    for(int p=1; p<nParts; p++)
+        vParts.emplace_back(part, p);
+    part(0);
+    for(thread &t : vParts)
+        t.join();
+    for(const vector<pair<int,int> > &vFound : vPartFound)
+        vDistIdx.insert(vDistIdx.end(), vFound.begin(), vFound.end());
+    if(vDistIdx.empty())
+        return;
 
     sort(vDistIdx.begin(),vDistIdx.end());
     const float median = vDistIdx[vDistIdx.size()/2].first;
