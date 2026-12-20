@@ -56,6 +56,7 @@ constexpr float kMaxCompensationRotRad = 0.5f;
 // back to claim images for the keyframes made meanwhile: the image buffer
 // only holds a couple of seconds, and a stereo match can be slow.
 constexpr double kIntegrateBudgetMs = 250.0;
+constexpr double kLeaveBehindBudgetMs = 50.0;
 
 // DenseMapping.sensorN.depthSource: "image" (default) or "stereo".
 // Returns false on anything else.
@@ -365,6 +366,18 @@ DenseMapping::~DenseMapping()
 int DenseMapping::GetNumSensors() const
 { return static_cast<int>(mvSensors.size()); }
 
+void DenseMapping::SetWorld(const Sophus::SE3f& world_from_slam)
+{ mWorld = world_from_slam; }
+
+void DenseMapping::KeepWithin(float metres)
+{ mKeepWithinM = metres; }
+
+bool DenseMapping::StowTo(const std::string& path)
+{
+    const std::unique_lock<std::mutex> lock = LockForRead();
+    return mMap.stow_to(path);
+}
+
 void DenseMapping::RequestFinish()
 {
     mbFinishRequested = true;
@@ -526,7 +539,7 @@ void DenseMapping::PushFramePose(double timestamp, const Sophus::SE3f& Tcw)
 {
     if (mvSensors.size() < 2 || !mCfg.motion_compensation)
         return; // only a second sensor ever needs it
-    const Sophus::SE3f Twc = Tcw.inverse();
+    const Sophus::SE3f Twc = mWorld * Tcw.inverse();
     dense_mapping::Pose T = dense_mapping::Pose::Identity();
     T.linear() = Twc.rotationMatrix();
     T.translation() = Twc.translation();
@@ -654,6 +667,9 @@ void DenseMapping::Step()
         bool current;
     };
     std::unordered_map<std::uint64_t, Seen> seen;
+    bool haveNewest = false;
+    std::uint64_t newestId = 0;
+    Eigen::Vector3f newestAt = Eigen::Vector3f::Zero();
 
     Map* pCurrent = mpAtlas->GetCurrentMap();
     mMap.set_settling(pCurrent && pCurrent->isImuInitialized() && pCurrent->GetIniertialBA2());
@@ -666,7 +682,7 @@ void DenseMapping::Step()
         {
             if (!pKF || pKF->isBad())
                 continue;
-            const Sophus::SE3f Twc = pKF->GetPoseInverse();
+            const Sophus::SE3f Twc = mWorld * pKF->GetPoseInverse();
             Seen s;
             s.Twc = dense_mapping::Pose::Identity();
             s.Twc.linear() = Twc.rotationMatrix();
@@ -674,6 +690,12 @@ void DenseMapping::Step()
             s.t = pKF->mTimeStamp;
             s.current = isCurrent;
             seen[pKF->mnId] = s;
+            if (isCurrent && (!haveNewest || pKF->mnId >= newestId))
+            {
+                haveNewest = true;
+                newestId = pKF->mnId;
+                newestAt = s.Twc.translation();
+            }
         }
     }
 
@@ -692,6 +714,34 @@ void DenseMapping::Step()
     }
     for (auto it = mResolved.begin(); it != mResolved.end();)
         it = seen.count(it->first) ? std::next(it) : mResolved.erase(it);
+    const float keepWithin = mKeepWithinM.load();
+    const auto beyondReach = [&](const Seen& s) {
+        return keepWithin > 0.0f && haveNewest && (s.Twc.translation() - newestAt).norm() > keepWithin;
+    };
+    if (keepWithin > 0.0f && haveNewest)
+    {
+        std::vector<std::uint64_t> held;
+        {
+            std::lock_guard<std::mutex> lockMap(mMutexMap);
+            held = mMap.keyframe_ids();
+        }
+        const Timing::TimePoint tLeave = Timing::Now();
+        for (std::uint64_t id: held)
+        {
+            const auto it = seen.find(id);
+            if (it == seen.end() || !beyondReach(it->second))
+                continue;
+            {
+                std::lock_guard<std::mutex> lockMap(mMutexMap);
+                if (!mMap.set_active(id, false))
+                    continue;
+                ++mStats.left_behind;
+            }
+            LetReadersIn();
+            if (mbFinishRequested || Timing::MsSince(tLeave) > kLeaveBehindBudgetMs)
+                break;
+        }
+    }
 
     // ---- 3a. Claim a depth image for every (keyframe, sensor) still open ----
     // Cheap (depth images were decimated on arrival, stereo pairs are only
@@ -730,17 +780,18 @@ void DenseMapping::Step()
                 pending.push_back(std::move(p));
         }
     }
-    // Oldest keyframe first, the SLAM camera's own image before the others.
+    // Newest keyframe first, the SLAM camera's own image before the others: a
+    // mapper that is behind maps where the vehicle is, not where it was.
     std::sort(pending.begin(), pending.end(), [](const Pending& a, const Pending& b) {
-        return a.id != b.id ? a.id < b.id : a.sensor < b.sensor;
+        return a.id != b.id ? a.id > b.id : a.sensor < b.sensor;
     });
     // A matcher that cannot keep up: give up on the oldest images waiting.
     if (pending.size() > static_cast<std::size_t>(mCfg.stereo_backlog))
     {
         const std::size_t excess = pending.size() - static_cast<std::size_t>(mCfg.stereo_backlog);
-        for (std::size_t i = 0; i < excess; ++i)
+        for (std::size_t i = pending.size() - excess; i < pending.size(); ++i)
             ++gaveUp[static_cast<std::size_t>(pending[i].sensor)];
-        pending.erase(pending.begin(), pending.begin() + static_cast<std::ptrdiff_t>(excess));
+        pending.resize(pending.size() - excess);
         static bool warned = false;
         if (!warned)
         {
@@ -819,7 +870,7 @@ void DenseMapping::Step()
             mMap.set_active(id, false);
             continue;
         }
-        if (budget <= 0)
+        if (budget <= 0 || beyondReach(s))
             continue;
         if (Timing::MsSince(tBudget) > static_cast<double>(mCfg.reintegrate_budget_ms))
         {
@@ -882,6 +933,7 @@ DenseMapping::Stats DenseMapping::GetStats()
         s.voxels = mMap.num_voxels();
         s.settled = mMap.num_settled();
         s.most_settled_m = mMap.most_settled_m();
+        s.stowed = mMap.num_stowed();
         s.occupancy_blocks = mMap.occupancy() ? mMap.occupancy()->num_blocks() : 0;
     }
     std::lock_guard<std::mutex> lock(mMutexDepth);
@@ -901,7 +953,8 @@ std::string DenseMapping::StatusLine()
     std::ostringstream os;
     os << "[Dense] depth images " << s.depth_frames << ", atlas keyframes " << s.atlas_keyframes << ", integrated "
        << s.integrated << " (in map " << s.active_keyframes << "/" << s.keyframes << "), reintegrated "
-       << s.reintegrated << ", removed " << s.removed << ", no_depth " << s.no_depth << ", voxels " << s.voxels;
+       << s.reintegrated << ", removed " << s.removed << ", no_depth " << s.no_depth << ", left behind " << s.left_behind
+       << ", stowed " << s.stowed << ", voxels " << s.voxels;
     if (mCfg.occupancy)
         os << ", occupancy blocks " << s.occupancy_blocks;
     if (mCfg.settle)

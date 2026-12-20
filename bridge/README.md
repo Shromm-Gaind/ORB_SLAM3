@@ -28,6 +28,9 @@ orbslam3_bridge Vocabulary/ORBvoc.txt ros2/orbslam3/config/stereo-inertial/orbsl
 | `--map-reach-m m` | 0.8 | The ground at a column is a plane through the ground this far about it: what the vehicle's footprint spans |
 | `--map-overhead-m m` | 1.0 | What stands in a column is looked for no higher than this above the ground: the vehicle's height |
 | `--map-disparity-sd px` | 0.5 | The stereo matcher's disparity error, one standard deviation |
+| `--map-keep-m m` | 60 | Keyframes farther than this from the newest leave the dense map's grids and keep their depth, so the grids' memory and the time to read a window from them follow this reach and not the distance driven; one the vehicle comes back within reach of goes in again at the pose it has by then, a loop closure's included. 0 keeps every keyframe in |
+| `--map-stow file` | none | The depth of the keyframes out of the grids is kept in this file and not in memory (75 kB a keyframe at 250 by 150 depths): for drives of hours, on a fast disk |
+| `--map-coarse-m m` | 0.2 | The size of that map's columns: 120 of them a side, 24 m at 0.2 m. Larger for a map that reaches farther, for a vehicle driven fast on depth that reaches as far |
 | `--map-fine-m m` | 0.1 | After each window, a second of 120 columns this size about the vehicle (12 m at 0.1 m), for a planner that searches finer than the map's 0.2 m columns; no finer than the occupancy grid's voxels, and 0 for none |
 | `--counts-log` | off | With `--log-dir`, write `counts.bin`: for each finer window, a 36-byte header (time in ns as u64; epoch, voxels a side and levels as u32; the corner's x, y, z and the voxel size as f32) and then, for every voxel with z innermost, how many keyframes hit it and how many saw through it, a byte each, at most 255 |
 | `--preview-hz` | 0 | How often the tracked eye's picture goes out with its keypoints, for a view of what is tracked ("Out: the preview"); 0 never |
@@ -37,6 +40,7 @@ orbslam3_bridge Vocabulary/ORBvoc.txt ros2/orbslam3/config/stereo-inertial/orbsl
 | `--scan-log` | off | With `--log-dir` and `--counts-log`, write `scans.bin`: every depth scan as the map takes it or gives it back (`DenseMap::log_scans`), with each counted window's time between them. `occupancy_replay scans.bin counts.bin out.bin [min-hits] [name=value ...]` builds the occupancy grid again from it and writes each of those windows' voxels as `counts.bin` does, each voxel's state before its counts: what a change to the grid makes of a drive already driven. `surface_replay scans.bin counts.bin out.bin [name=value ...]` builds the whole dense map again and writes the ground surface fitted at each of those windows |
 | `--ahead-log` | off | With `--log-dir`, write `ahead.bin` and `ahead_cloud.bin`: what the occupancy grid and the dense cloud know round the vehicle (below) |
 | `--inertial` | off | Stereo-inertial (`System::IMU_STEREO`): each frame is tracked with the tracked pair's IMU samples since the frame before |
+| `--level-start` | off | Without `--inertial`: `base_link` at each map's first frame is taken as upright, the dense map is built in that frame and the map round the vehicle is sent as it is once an IMU has initialised. For pictures that come with no IMU, begun on level ground: the map tilts by however much the vehicle did at that frame |
 
 The settings file is an ordinary ORB-SLAM3 one. Its `Camera*` and `Stereo.T_c1_c2` must describe the tracked
 pair; the bridge does not check them against the stream. The camera's place on the vehicle comes from the

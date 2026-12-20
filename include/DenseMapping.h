@@ -118,6 +118,8 @@ public:
         // Scans put in raised or lowered to lie on the map's ground, and the most of it (m).
         std::uint64_t settled = 0;
         float most_settled_m = 0.0f;
+        std::uint64_t left_behind = 0;    // times a keyframe was taken out for lying farther than KeepWithin
+        std::size_t stowed = 0;           // keyframes whose depth is in the stow file alone
     };
 
     // Read the DenseMapping.* keys and the camera intrinsics from an
@@ -133,6 +135,19 @@ public:
     // Defined in the library, not inline: callers built with other compiler
     // flags must not compute anything from this class's containers.
     int GetNumSensors() const;
+
+    // The map's frame in place of SLAM's world: every keyframe's pose is taken through this. For
+    // a map without an IMU, whose world is its first camera and not upright; before the first frame.
+    void SetWorld(const Sophus::SE3f& world_from_slam);
+
+    // Keyframes farther than this from the newest are taken out of the grids and keep their depth,
+    // so that the map's size and the cost of reading it follow the reach and not the distance
+    // driven; one the vehicle comes back within reach of is put in again at the pose it has by
+    // then. 0 (the default) keeps every keyframe in.
+    void KeepWithin(float metres);
+
+    // The depth of keyframes out of the grids is kept in this file and not in memory.
+    bool StowTo(const std::string& path);
 
     // Hand over a depth image from the given sensor (0 = the SLAM camera),
     // registered to that sensor's left rectified image. For sensor 0 the
@@ -259,6 +274,8 @@ private:
     Atlas* mpAtlas;
     const dense_mapping::DenseConfig mCfg;
     const std::vector<Sensor> mvSensors;
+    Sophus::SE3f mWorld;
+    std::atomic<float> mKeepWithinM{0.0f};
 
     std::mutex mMutexDepth; // guards mvStreams and mPoses
     std::vector<DepthStream> mvStreams;
@@ -278,7 +295,7 @@ private:
     // Per keyframe, one bit per sensor: set once that sensor's depth has
     // been integrated or given up on.
     std::unordered_map<std::uint64_t, std::uint8_t> mResolved;
-    // Claimed and not yet integrated, oldest keyframe first. Carried from
+    // Claimed and not yet integrated, newest keyframe first. Carried from
     // one cycle to the next when a cycle's time runs out. Thread-private.
     std::vector<Pending> mPending;
     // One matcher per stereo-source sensor, made on its first pair.

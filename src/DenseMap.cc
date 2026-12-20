@@ -164,6 +164,72 @@ DenseMap::DenseMap(const DenseConfig& cfg)
 
 DenseMap::~DenseMap() = default;
 
+bool DenseMap::stow_to(const std::string& path)
+{
+    std::fstream file(path, std::ios::in | std::ios::out | std::ios::binary | std::ios::trunc);
+    if (!file)
+        return false;
+    for (auto& kv: keyframes_)
+        fetch(kv.second);
+    for (auto& kv: keyframes_)
+        std::fill(kv.second.stowed_at.begin(), kv.second.stowed_at.end(), -1);
+    stow_file_ = std::move(file);
+    stow_end_ = 0;
+    for (auto& kv: keyframes_)
+        if (!kv.second.active)
+            stow(kv.second);
+    return true;
+}
+
+void DenseMap::stow(Entry& e)
+{
+    if (!stow_file_.is_open())
+        return;
+    e.stowed_at.resize(e.scans.size(), -1);
+    for (std::size_t i = 0; i < e.scans.size(); ++i)
+    {
+        DepthFrame& f = e.scans[i];
+        if (f.depth_mm.empty())
+            continue;
+        if (e.stowed_at[i] < 0)
+        {
+            const std::streamsize bytes = static_cast<std::streamsize>(f.depth_mm.size() * sizeof(std::uint16_t));
+            stow_file_.clear();
+            stow_file_.seekp(stow_end_);
+            stow_file_.write(reinterpret_cast<const char*>(f.depth_mm.data()), bytes);
+            if (!stow_file_)
+                return;
+            e.stowed_at[i] = stow_end_;
+            stow_end_ += bytes;
+        }
+        std::vector<std::uint16_t>().swap(f.depth_mm);
+    }
+    if (!e.stowed)
+        ++num_stowed_;
+    e.stowed = true;
+}
+
+void DenseMap::fetch(Entry& e)
+{
+    if (!e.stowed)
+        return;
+    for (std::size_t i = 0; i < e.scans.size(); ++i)
+    {
+        DepthFrame& f = e.scans[i];
+        if (!f.depth_mm.empty() || e.stowed_at[i] < 0)
+            continue;
+        f.depth_mm.assign(static_cast<std::size_t>(f.width) * static_cast<std::size_t>(f.height), 0);
+        stow_file_.clear();
+        stow_file_.seekg(e.stowed_at[i]);
+        stow_file_.read(reinterpret_cast<char*>(f.depth_mm.data()),
+                        static_cast<std::streamsize>(f.depth_mm.size() * sizeof(std::uint16_t)));
+        if (!stow_file_)
+            std::fill(f.depth_mm.begin(), f.depth_mm.end(), 0);
+    }
+    e.stowed = false;
+    --num_stowed_;
+}
+
 void DenseMap::apply(Entry& e, int sign)
 {
     for (std::size_t scan = 0; scan < e.scans.size(); ++scan)
@@ -425,6 +491,8 @@ bool DenseMap::insert_keyframe(std::uint64_t id, const Pose& Twc, DepthFrame fra
         ++num_active_;
         apply(e, +1);
     }
+    else
+        stow(e);
     return true;
 }
 
@@ -443,6 +511,8 @@ bool DenseMap::add_scan(std::uint64_t id, DepthFrame frame)
     e.lifts.resize(e.scans.size(), Pose::Identity());
     if (e.active)
         apply_lifted(e, e.scans.size() - 1, +1);
+    else
+        stow(e);
     return true;
 }
 
@@ -492,6 +562,7 @@ bool DenseMap::set_active(std::uint64_t id, bool active)
     Entry& e = it->second;
     if (active)
     {
+        fetch(e);
         e.active = true;
         ++num_active_;
         apply(e, +1);
@@ -501,6 +572,7 @@ bool DenseMap::set_active(std::uint64_t id, bool active)
         apply(e, -1);
         e.active = false;
         --num_active_;
+        stow(e);
     }
     return true;
 }
@@ -516,6 +588,7 @@ bool DenseMap::remove_keyframe(std::uint64_t id)
         --num_active_;
     }
     num_scans_ -= it->second.scans.size();
+    num_stowed_ -= it->second.stowed;
     keyframes_.erase(it);
     return true;
 }
@@ -530,6 +603,7 @@ void DenseMap::clear()
     keyframes_.clear();
     num_active_ = 0;
     num_scans_ = 0;
+    num_stowed_ = 0;
 }
 
 bool DenseMap::is_active(std::uint64_t id) const

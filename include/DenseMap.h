@@ -40,6 +40,7 @@
 #include <Eigen/Geometry>
 #include <cstddef>
 #include <cstdint>
+#include <fstream>
 #include <iosfwd>
 #include <memory>
 #include <string>
@@ -271,6 +272,12 @@ public:
 
     void clear();
 
+    // From here on the depth of a keyframe that is out of the grid is kept in this file and not
+    // in memory, and read back when the keyframe is put in again. The file is made anew, and a
+    // scan is written to it once. Returns false, and changes nothing, if it cannot be made.
+    bool stow_to(const std::string& path);
+    std::size_t num_stowed() const noexcept { return num_stowed_; }
+
     bool has_keyframe(std::uint64_t id) const { return keyframes_.count(id) != 0; }
     bool is_active(std::uint64_t id) const;
     std::vector<std::uint64_t> keyframe_ids() const;
@@ -345,6 +352,8 @@ private:
     struct Entry {
         std::vector<DepthFrame> scans; // at most one per sensor index
         std::vector<Pose> lifts;       // what took each onto the map as it went in (DenseConfig::settle)
+        std::vector<std::int64_t> stowed_at; // where each lies in the stow file, -1 until written
+        bool stowed = false;           // its depth is in the stow file alone
         Pose Twc = Pose::Identity();
         bool active = false;
     };
@@ -353,6 +362,8 @@ private:
     void apply(Entry& e, int sign);
     void apply_lifted(Entry& e, std::size_t scan, int sign);
     void apply_scan(const DepthFrame& f, const Pose& Twc, int sign);
+    void stow(Entry& e);
+    void fetch(Entry& e);
 
     DenseConfig cfg_;
     float inv_voxel_;
@@ -367,6 +378,9 @@ private:
     float most_settled_m_ = 0.0f;
     std::unique_ptr<OccupancyGrid> occ_;
     std::ostream* scan_log_ = nullptr;
+    std::fstream stow_file_;
+    std::int64_t stow_end_ = 0;
+    std::size_t num_stowed_ = 0;
 };
 
 } // namespace dense_mapping

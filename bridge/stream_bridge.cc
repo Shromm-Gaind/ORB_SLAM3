@@ -79,6 +79,7 @@ struct Options {
     bool exit_on_end = false;
     bool viewer = false;
     bool inertial = false;
+    bool level_start = false;
     double movers_hz = 0.0;
     double preview_hz = 0.0;
     double movers_reach_m = 20.0;
@@ -102,6 +103,9 @@ struct Options {
     double map_joined = 0.6;
     double map_placed = 0.5;
     double map_disparity_sd = 0.0;
+    double map_coarse_m = 0.2;
+    double map_keep_m = 60.0;
+    std::string map_stow;
     double map_fine_m = 0.1;
     double map_after_m = 2.0;
     double map_settle_s = 3.0;
@@ -118,6 +122,7 @@ void Usage()
                  "  --exit-on-end        end when the stream closes; default: connect again\n"
                  "  --viewer             open the Pangolin viewer\n"
                  "  --inertial           stereo-inertial: track with the tracked pair's IMU samples too\n"
+                 "  --level-start        without --inertial: take base_link at each map's first frame as upright, and send the map as with an IMU\n"
                  "  --preview-hz rate    how often the tracked eye's picture goes out at half size with its keypoints, for a view of what is tracked (0: never)\n"
                  "  --movers-hz rate     how often the tracked pair's depth goes out for the watch on what moves (0: never)\n"
                  "  --movers-decimation n one pixel in n each way of that depth goes out (4, as the map's). Finer was tried: at 2 the points' errors are alike, and a hundred clumps of trees a drive are taken for movers\n"
@@ -130,6 +135,9 @@ void Usage()
                  "  --map-hz rate        how often the map round the vehicle goes out with the poses (2); 0 never\n"
                  "  --map-after-m d      and only once the vehicle is this far from where the current map began (2)\n"
                  "  --map-settle-s s     and not for this long after the IMU's initialisation corrects the map (3)\n"
+                 "  --map-keep-m m       keyframes farther than this from the newest leave the dense map's grids until the vehicle is back (60); 0 keeps all in\n"
+                 "  --map-stow file      and their depth is kept in this file, not in memory\n"
+                 "  --map-coarse-m m     the size of that map's columns, 120 of them a side (0.2: 24 m)\n"
                  "  --map-fine-m m       a second window of columns this size about the vehicle after each, for the planner's search (0.1; 0 for none)\n"
                  "  --map-min-hits n     a voxel is occupied in that map once this many keyframes have hit it (3)\n"
                  "  --map-reach-m m      the ground at a column is a plane through the ground this far about it: what the\n"
@@ -213,6 +221,7 @@ bool Parse(int argc, char** argv, Options& o)
         else if (a == "--exit-on-end") o.exit_on_end = true;
         else if (a == "--viewer") o.viewer = true;
         else if (a == "--inertial") o.inertial = true;
+        else if (a == "--level-start") o.level_start = true;
         else if (a == "--ahead-log") o.ahead_log = true;
         else if (a == "--window-log") o.window_log = true;
         else if (a == "--counts-log") o.counts_log = true;
@@ -223,6 +232,9 @@ bool Parse(int argc, char** argv, Options& o)
         else if (a == "--eye-height-m") { std::string v; if (!value(v)) return false; o.eye_height_m = std::max(0.05, std::atof(v.c_str())); }
         else if (a == "--stereo-odometry") o.stereo_odometry = true;
         else if (a == "--mover-superpixels") o.mover_superpixels = true;
+        else if (a == "--map-stow") { if (!value(o.map_stow)) return false; }
+        else if (a == "--map-keep-m") { std::string v; if (!value(v)) return false; o.map_keep_m = std::max(0.0, std::atof(v.c_str())); }
+        else if (a == "--map-coarse-m") { std::string v; if (!value(v)) return false; o.map_coarse_m = std::max(0.05, std::atof(v.c_str())); }
         else if (a == "--map-fine-m") { std::string v; if (!value(v)) return false; o.map_fine_m = std::atof(v.c_str()); }
         else if (a == "--map-min-hits") { std::string v; if (!value(v)) return false; o.map_min_hits = std::atoi(v.c_str()); }
         else if (a == "--map-reach-m") { std::string v; if (!value(v)) return false; o.map_reach_m = std::atof(v.c_str()); }
@@ -963,7 +975,7 @@ struct LatestPose {
 // holds occupied, and the ground as a surface with what stands on it (StereoStream.h). Only once
 // the IMU is initialised: the map frame is ORB-SLAM3's world then, upright, and a column of it is
 // a column of the grid's voxels.
-void SendWindows(double hz, int minHits, float fine, dense_mapping::SurfaceOptions surfaceOptions, float overhead,
+void SendWindows(double hz, int minHits, float coarse, float fine, dense_mapping::SurfaceOptions surfaceOptions, float overhead,
                  ORB_SLAM3::DenseMapping* dense, LatestPose& latest, int fd, const addrinfo* to,
                  const std::string& logPath, const std::string& countsPath, const std::string& cloudPath)
 {
@@ -980,7 +992,8 @@ void SendWindows(double hz, int minHits, float fine, dense_mapping::SurfaceOptio
     std::vector<std::uint8_t> narrow;
     std::vector<std::uint8_t> everyHit;
     std::vector<std::uint32_t> logged;
-    constexpr float kCoarse = 0.2f, kBelow = 1.2f, kBin = 0.05f;
+    const float kCoarse = coarse;
+    constexpr float kBelow = 1.2f, kBin = 0.05f;
     constexpr int kColumns = 120, kLevels = 30;
     const float level = dense->GetOccupancyVoxelSize();
     const int bins = static_cast<int>(std::lround(kLevels * level / kBin));
@@ -1345,6 +1358,12 @@ int main(int argc, char** argv)
         std::cerr << "--mover-superpixels does nothing: this OpenCV has no ximgproc (opencv_contrib)\n";
 #endif
     ORB_SLAM3::DenseMapping* dense = slam.GetDenseMapper();
+    if (dense)
+    {
+        dense->KeepWithin(static_cast<float>(options.map_keep_m));
+        if (!options.map_stow.empty() && !dense->StowTo(options.map_stow))
+            std::fprintf(stderr, "cannot make the stow file %s: depth stays in memory\n", options.map_stow.c_str());
+    }
 
     FrameQueue queue(options.every_frame);
     std::atomic<bool> ended{false};
@@ -1385,7 +1404,8 @@ int main(int argc, char** argv)
         surfaceOptions.farther = static_cast<float>(options.map_farther);
         surfaceOptions.joined = static_cast<float>(options.map_joined);
         surfaceOptions.placed = static_cast<float>(options.map_placed);
-        windows = std::thread(SendWindows, options.map_hz, options.map_min_hits, static_cast<float>(options.map_fine_m), surfaceOptions,
+        windows = std::thread(SendWindows, options.map_hz, options.map_min_hits, static_cast<float>(options.map_coarse_m),
+                              static_cast<float>(options.map_fine_m), surfaceOptions,
                               static_cast<float>(options.map_overhead_m), dense, std::ref(latest), outFd, outInfo,
                               options.window_log && !options.log_dir.empty() ? options.log_dir + "/windows.bin" : std::string(),
                               options.counts_log && !options.log_dir.empty() ? options.log_dir + "/counts.bin" : std::string(),
@@ -1404,6 +1424,8 @@ int main(int argc, char** argv)
     double trackMsSum = 0;
     bool gazeFrom = false;
     Sophus::SE3f gazeTcw;
+    const bool levelStart = options.level_start && !options.inertial;
+    bool worldSet = false;
     double gazeT = 0;
     auto lastReport = std::chrono::steady_clock::now();
     std::uint64_t reportedAt = 0;
@@ -1432,6 +1454,11 @@ int main(int argc, char** argv)
         float hiddenPart = 0.0f;
         const bool hiding = options.mask_movers && moverMask.At(h.sim_time_ns, hidden, hiddenPart);
         slam.SetMovingMask(hiding ? hidden : cv::Mat());
+        if (levelStart && dense && !worldSet)
+        {
+            dense->SetWorld(EyeInBase(h));
+            worldSet = true;
+        }
         const Sophus::SE3f Tcw = slam.TrackStereo(frame.left, frame.right, t, since);
         const float trackMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - started).count();
         ++tracked;
@@ -1483,8 +1510,8 @@ int main(int argc, char** argv)
             pose.map_id = static_cast<std::uint32_t>(map->GetId());
             pose.keyframes = static_cast<std::uint32_t>(map->KeyFramesInMap());
             const bool tracking = pose.state == ORB_SLAM3::Tracking::OK || pose.state == ORB_SLAM3::Tracking::OK_KLT;
-            const bool initialised = options.inertial && map->isImuInitialized();
-            const int corrections = initialised ? int(map->GetIniertialBA1()) + int(map->GetIniertialBA2()) + int(map->GetInertialTurned()) : 0;
+            const bool initialised = levelStart || (options.inertial && map->isImuInitialized());
+            const int corrections = initialised && !levelStart ? int(map->GetIniertialBA1()) + int(map->GetIniertialBA2()) + int(map->GetInertialTurned()) : 0;
             if (tracking && (!begun || map->GetId() != mapId || map->GetInitKFid() != originKf ||
                              initialised != imuInitialised || corrections != imuCorrections))
             {
@@ -1510,7 +1537,7 @@ int main(int argc, char** argv)
         {
             const Sophus::SE3f eye = EyeInBase(h);
             const Sophus::SE3f base =
-                (pose.flags & bridge::kImuInitialised) ? Tcw.inverse() * eye.inverse() : eye * Tcw.inverse() * eye.inverse();
+                (pose.flags & bridge::kImuInitialised) && !levelStart ? Tcw.inverse() * eye.inverse() : eye * Tcw.inverse() * eye.inverse();
             const Eigen::Vector3f camera = Tcw.inverse().translation();
             if (!mapPlaced)
             {
@@ -1526,7 +1553,7 @@ int main(int argc, char** argv)
                 latest.travelled = mapTravelled && t >= settledAt;
                 latest.valid = true;
                 latest.t = t;
-                latest.base = Tcw.inverse() * eye.inverse();
+                latest.base = base;
                 latest.sim_time_ns = h.sim_time_ns;
                 latest.epoch = pose.epoch;
                 latest.upright = (pose.flags & bridge::kImuInitialised) != 0;

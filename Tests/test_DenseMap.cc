@@ -387,6 +387,53 @@ TEST(DenseMap, ClearResetsEverything)
     EXPECT_TRUE(m.insert_keyframe(1, Pose::Identity(), frameOf(flatDepth(2.0f), cfg)));
 }
 
+TEST(DenseMap, AKeyframeStowedAndPutInAgainGivesTheSameMap)
+{
+    DenseConfig cfg;
+    const Pose Ta = makePose(0.0f, 0.0f, 0.0f, 5.0f);
+    const Pose Tb = makePose(0.2f, 0.05f, 0.1f, -8.0f);
+    const std::string path = ::testing::TempDir() + "dense_map_stow.bin";
+
+    DenseMap kept(cfg);
+    ASSERT_TRUE(kept.insert_keyframe(1, Ta, frameOf(wavyDepth(3), cfg)));
+    ASSERT_TRUE(kept.insert_keyframe(2, Tb, frameOf(wavyDepth(4), cfg)));
+
+    DenseMap m(cfg);
+    ASSERT_TRUE(m.stow_to(path));
+    ASSERT_TRUE(m.insert_keyframe(1, Ta, frameOf(wavyDepth(3), cfg)));
+    ASSERT_TRUE(m.insert_keyframe(2, Tb, frameOf(wavyDepth(4), cfg)));
+    for (int round = 0; round < 2; ++round)
+    {
+        ASSERT_TRUE(m.set_active(1, false));
+        ASSERT_TRUE(m.set_active(2, false));
+        EXPECT_EQ(m.num_stowed(), 2u);
+        EXPECT_EQ(m.num_voxels(), 0u);
+        ASSERT_TRUE(m.set_active(2, true));
+        ASSERT_TRUE(m.set_active(1, true));
+        EXPECT_EQ(m.num_stowed(), 0u);
+    }
+
+    const auto a = sortedPoints(m);
+    const auto b = sortedPoints(kept);
+    ASSERT_EQ(a.size(), b.size());
+    for (std::size_t i = 0; i < a.size(); ++i)
+        for (int k = 0; k < 3; ++k)
+            EXPECT_NEAR(a[i][k], b[i][k], 1e-4f);
+    std::remove(path.c_str());
+}
+
+TEST(DenseMap, WithNoStowFileAKeyframeOutOfTheGridKeepsItsDepth)
+{
+    DenseConfig cfg;
+    DenseMap m(cfg);
+    ASSERT_TRUE(m.insert_keyframe(1, Pose::Identity(), frameOf(wavyDepth(5), cfg)));
+    const std::size_t voxels = m.num_voxels();
+    ASSERT_TRUE(m.set_active(1, false));
+    EXPECT_EQ(m.num_stowed(), 0u);
+    ASSERT_TRUE(m.set_active(1, true));
+    EXPECT_EQ(m.num_voxels(), voxels);
+}
+
 // -------------------------------------------------------------- pose changes
 
 TEST(DenseMap, SmallPoseChangeIsIgnored)
