@@ -564,6 +564,21 @@ namespace ORB_SLAM3 {
         if(!found) hybridDormantRep_ = false;
     }
 
+    /// Whether a fixed-point remap leaves every pixel where it is, as it does for a pair that arrives rectified.
+    static bool IsIdentityMap(const cv::Mat& map1, const cv::Mat& map2) {
+        if (map1.type() != CV_16SC2 || map2.type() != CV_16UC1)
+            return false;
+        for (int y = 0; y < map1.rows; ++y) {
+            const cv::Vec2s* m1 = map1.ptr<cv::Vec2s>(y);
+            const uint16_t* m2 = map2.ptr<uint16_t>(y);
+            for (int x = 0; x < map1.cols; ++x) {
+                if (m1[x][0] != x || m1[x][1] != y || m2[x] != 0)
+                    return false;
+            }
+        }
+        return true;
+    }
+
     void Settings::precomputeRectificationMaps() {
         //Precompute rectification maps, new calibrations, ...
         cv::Mat K1 = static_cast<Pinhole*>(calibration1_)->toK();
@@ -592,6 +607,16 @@ namespace ORB_SLAM3 {
         // In fixed point, which is what remap works in: converted once here, not for every picture.
         cv::convertMaps(M1l_, M2l_, M1l_, M2l_, CV_16SC2);
         cv::convertMaps(M1r_, M2r_, M1r_, M2r_, CV_16SC2);
+
+        if (newImSize_ == originalImSize_ && IsIdentityMap(M1l_, M2l_) && IsIdentityMap(M1r_, M2r_)) {
+            bNeedToRectify_ = false;
+            M1l_.release();
+            M2l_.release();
+            M1r_.release();
+            M2r_.release();
+            if (Verbose::on)
+                cout << "\t-Rectification maps are exact identity; skipping per-frame remap" << endl;
+        }
 
         //Update calibration
         calibration1_->setParameter(P1.at<double>(0,0), 0);
