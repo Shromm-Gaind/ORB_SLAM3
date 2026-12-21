@@ -61,6 +61,10 @@
 #include <opencv2/highgui/highgui.hpp>
 #include <opencv2/features2d/features2d.hpp>
 #include <opencv2/imgproc/imgproc.hpp>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <mutex>
 #include <thread>
 #include <vector>
 #include <iostream>
@@ -842,17 +846,126 @@ namespace ORB_SLAM3
         return vResultKeys;
     }
 
-    // Each part of a piece of work on a thread of its own, the first part on the caller's.
+    namespace
+    {
+        /// Threads that outlive the frame. A caller runs the first part itself and takes queued parts
+        /// while it waits, so nested and concurrent calls cannot starve one another.
+        class OrbWorkerPool
+        {
+        public:
+            static OrbWorkerPool& Instance()
+            {
+                static OrbWorkerPool pool;
+                return pool;
+            }
+
+            template <typename Work>
+            void Run(int nItems, Work&& work)
+            {
+                if (nItems <= 1)
+                {
+                    if (nItems == 1) work(0);
+                    return;
+                }
+                struct Batch
+                {
+                    int remaining;
+                    std::mutex doneMu;
+                    std::condition_variable doneCv;
+                };
+                Batch batch{nItems - 1};
+                {
+                    std::lock_guard<std::mutex> lock(mu_);
+                    for (int i = 1; i < nItems; ++i)
+                    {
+                        tasks_.push_back([&work, &batch, i]() {
+                            work(i);
+                            std::lock_guard<std::mutex> dl(batch.doneMu);
+                            if (--batch.remaining == 0)
+                                batch.doneCv.notify_one();
+                        });
+                    }
+                }
+                cv_.notify_all();
+
+                work(0);
+                while (true)
+                {
+                    {
+                        std::lock_guard<std::mutex> dl(batch.doneMu);
+                        if (batch.remaining == 0)
+                            return;
+                    }
+                    std::function<void()> task;
+                    {
+                        std::lock_guard<std::mutex> lock(mu_);
+                        if (!tasks_.empty())
+                        {
+                            task = std::move(tasks_.back());
+                            tasks_.pop_back();
+                        }
+                    }
+                    if (task)
+                    {
+                        task();
+                        continue;
+                    }
+                    std::unique_lock<std::mutex> dl(batch.doneMu);
+                    batch.doneCv.wait(dl, [&]() { return batch.remaining == 0; });
+                    return;
+                }
+            }
+
+        private:
+            OrbWorkerPool()
+            {
+                const unsigned cores = std::max(1u, std::thread::hardware_concurrency());
+                const unsigned nWorkers = cores > 1 ? cores - 1 : 1;
+                workers_.reserve(nWorkers);
+                for (unsigned i = 0; i < nWorkers; ++i)
+                {
+                    workers_.emplace_back([this]() {
+                        while (true)
+                        {
+                            std::function<void()> task;
+                            {
+                                std::unique_lock<std::mutex> lock(mu_);
+                                cv_.wait(lock, [this]() { return stop_ || !tasks_.empty(); });
+                                if (stop_ && tasks_.empty())
+                                    return;
+                                task = std::move(tasks_.front());
+                                tasks_.pop_front();
+                            }
+                            task();
+                        }
+                    });
+                }
+            }
+
+            ~OrbWorkerPool()
+            {
+                {
+                    std::lock_guard<std::mutex> lock(mu_);
+                    stop_ = true;
+                }
+                cv_.notify_all();
+                for (std::thread& t : workers_)
+                    if (t.joinable()) t.join();
+            }
+
+            std::mutex mu_;
+            std::condition_variable cv_;
+            std::deque<std::function<void()>> tasks_;
+            std::vector<std::thread> workers_;
+            bool stop_ = false;
+        };
+    }
+
+    /// Each part of a piece of work on a pooled thread, the first part on the caller's.
     template <typename Work>
     static void EachLevel(int nLevels, Work work)
     {
-        std::vector<std::thread> vThreads;
-        vThreads.reserve(nLevels);
-        for(int level=1; level<nLevels; level++)
-            vThreads.emplace_back(work, level);
-        work(0);
-        for(std::thread &t : vThreads)
-            t.join();
+        OrbWorkerPool::Instance().Run(nLevels, work);
     }
 
     void ORBextractor::ComputeKeyPointsOctTree(vector<vector<KeyPoint> >& allKeypoints)
