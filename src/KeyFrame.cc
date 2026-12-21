@@ -31,6 +31,7 @@ namespace ORB_SLAM3
 {
 
 long unsigned int KeyFrame::nNextId=0;
+bool KeyFrame::sbReleaseCulled=true;
 
 KeyFrame::KeyFrame():
         mnFrameId(0),  mTimeStamp(0), mnGridCols(FRAME_GRID_COLS), mnGridRows(FRAME_GRID_ROWS),
@@ -303,29 +304,32 @@ int KeyFrame::GetNumberMPs()
 void KeyFrame::AddMapPoint(MapPoint *pMP, const size_t &idx)
 {
     unique_lock<mutex> lock(mMutexFeatures);
-    mvpMapPoints[idx]=pMP;
+    if(idx<mvpMapPoints.size())
+        mvpMapPoints[idx]=pMP;
 }
 
 void KeyFrame::EraseMapPointMatch(const int &idx)
 {
     unique_lock<mutex> lock(mMutexFeatures);
-    mvpMapPoints[idx]=static_cast<MapPoint*>(NULL);
+    if(idx>=0 && static_cast<size_t>(idx)<mvpMapPoints.size())
+        mvpMapPoints[idx]=static_cast<MapPoint*>(NULL);
 }
 
 void KeyFrame::EraseMapPointMatch(MapPoint* pMP)
 {
     tuple<size_t,size_t> indexes = pMP->GetIndexInKeyFrame(this);
     size_t leftIndex = get<0>(indexes), rightIndex = get<1>(indexes);
-    if(leftIndex != -1)
+    if(leftIndex != -1 && leftIndex<mvpMapPoints.size())
         mvpMapPoints[leftIndex]=static_cast<MapPoint*>(NULL);
-    if(rightIndex != -1)
+    if(rightIndex != -1 && rightIndex<mvpMapPoints.size())
         mvpMapPoints[rightIndex]=static_cast<MapPoint*>(NULL);
 }
 
 
 void KeyFrame::ReplaceMapPointMatch(const int &idx, MapPoint* pMP)
 {
-    mvpMapPoints[idx]=pMP;
+    if(idx>=0 && static_cast<size_t>(idx)<mvpMapPoints.size())
+        mvpMapPoints[idx]=pMP;
 }
 
 set<MapPoint*> KeyFrame::GetMapPoints()
@@ -379,7 +383,7 @@ vector<MapPoint*> KeyFrame::GetMapPointMatches()
 MapPoint* KeyFrame::GetMapPoint(const size_t &idx)
 {
     unique_lock<mutex> lock(mMutexFeatures);
-    return mvpMapPoints[idx];
+    return idx<mvpMapPoints.size() ? mvpMapPoints[idx] : static_cast<MapPoint*>(NULL);
 }
 
 void KeyFrame::UpdateConnections(bool upParent)
@@ -677,11 +681,228 @@ void KeyFrame::SetBadFlag()
             mTcp = mTcw * mpParent->GetPoseInverse();
         }
         mbBad = true;
+        mbOutOfMap = true;
     }
 
 
     mpMap->EraseKeyFrame(this);
     mpKeyFrameDB->erase(this);
+    mpMap->BuryKeyFrame(this);
+}
+
+void KeyFrame::ReleaseFeatures()
+{
+    unique_lock<mutex> lock(mMutexConnections);
+    unique_lock<mutex> lock1(mMutexFeatures);
+    N = 0;
+    vector<cv::KeyPoint>().swap(mvKeys);
+    vector<cv::KeyPoint>().swap(mvKeysUn);
+    vector<cv::KeyPoint>().swap(mvKeysRight);
+    vector<float>().swap(mvuRight);
+    vector<float>().swap(mvDepth);
+    mDescriptors.release();
+    mBowVec.clear();
+    mFeatVec.clear();
+    vector<MapPoint*>().swap(mvpMapPoints);
+    vector<long long int>().swap(mvBackupMapPointsId);
+    vector<vector<vector<size_t> > >().swap(mGrid);
+    vector<vector<vector<size_t> > >().swap(mGridRight);
+    vector<int>().swap(mvLeftToRightMatch);
+    vector<int>().swap(mvRightToLeftMatch);
+    mConnectedKeyFrameWeights.clear();
+    vector<KeyFrame*>().swap(mvpOrderedConnectedKeyFrames);
+    vector<int>().swap(mvOrderedWeights);
+    mBackupConnectedKeyFrameIdWeights.clear();
+    mbFeaturesReleased = true;
+}
+
+namespace {
+struct __attribute__((packed)) Stowed {
+    float u, v, uRight, depth, angle;
+    unsigned char octave;
+    unsigned char descriptor[32];
+    unsigned long long point;
+    float seen[3];
+};
+}
+
+bool KeyFrame::Thaw(std::istream &stow, std::unordered_map<unsigned long long, MapPoint*> &points,
+                    const std::vector<std::pair<unsigned int, float> > *words)
+{
+    if(mnStowedAt<0 || !isFrozen())
+        return false;
+    unsigned long long id = 0;
+    unsigned int count = 0;
+    stow.clear();
+    stow.seekg(mnStowedAt);
+    stow.read(reinterpret_cast<char*>(&id), sizeof(id));
+    stow.read(reinterpret_cast<char*>(&count), sizeof(count));
+    if(!stow || id!=mnId || count>100000)
+        return false;
+    vector<Stowed> vStowed(count);
+    stow.read(reinterpret_cast<char*>(vStowed.data()), static_cast<std::streamsize>(count*sizeof(Stowed)));
+    if(!stow)
+        return false;
+
+    {
+        unique_lock<mutex> lock(mMutexConnections);
+        unique_lock<mutex> lock1(mMutexFeatures);
+        mvKeysUn.assign(count, cv::KeyPoint());
+        mvuRight.assign(count, -1.0f);
+        mvDepth.assign(count, -1.0f);
+        mDescriptors = cv::Mat(static_cast<int>(count), 32, CV_8U);
+        mGrid.assign(mnGridCols, vector<vector<size_t> >(mnGridRows));
+        for(unsigned int i=0; i<count; i++)
+        {
+            const Stowed &s = vStowed[i];
+            const int octave = std::min<int>(s.octave, mnScaleLevels-1);
+            mvKeysUn[i] = cv::KeyPoint(s.u, s.v, 31.0f*mvScaleFactors[octave], s.angle, 0.0f, octave);
+            mvuRight[i] = s.uRight;
+            mvDepth[i] = s.depth;
+            memcpy(mDescriptors.ptr<unsigned char>(static_cast<int>(i)), s.descriptor, 32);
+            const int col = static_cast<int>(round((s.u-mnMinX)*mfGridElementWidthInv));
+            const int row = static_cast<int>(round((s.v-mnMinY)*mfGridElementHeightInv));
+            if(col>=0 && col<mnGridCols && row>=0 && row<mnGridRows)
+                mGrid[col][row].push_back(i);
+        }
+        mvKeys = mvKeysUn;
+        mvpMapPoints.assign(count, static_cast<MapPoint*>(NULL));
+        mBowVec.clear();
+        mFeatVec.clear();
+        N = static_cast<int>(count);
+        mbFeaturesReleased = false;
+        mbFrozen = false;
+        mbOutOfMap = false;
+    }
+    ComputeBoW();
+    if(words)
+    {
+        mBowVec.clear();
+        for(const std::pair<unsigned int, float> &word : *words)
+            mBowVec.addWeight(word.first, word.second);
+    }
+
+    const Sophus::SE3f Twc = GetPoseInverse();
+    for(unsigned int i=0; i<count; i++)
+    {
+        const Stowed &s = vStowed[i];
+        MapPoint* pMP = NULL;
+        const auto held = points.find(s.point);
+        if(held!=points.end() && !held->second->isBad() && !held->second->IsInKeyFrame(this))
+            pMP = held->second;
+        else if(held==points.end())
+        {
+            pMP = new MapPoint(Twc * Eigen::Vector3f(s.seen[0], s.seen[1], s.seen[2]), this, mpMap);
+            mpMap->AddMapPoint(pMP);
+            points[s.point] = pMP;
+        }
+        if(!pMP)
+            continue;
+        pMP->AddObservation(this, static_cast<int>(i));
+        AddMapPoint(pMP, i);
+        pMP->ComputeDistinctiveDescriptors();
+        pMP->UpdateNormalAndDepth();
+    }
+    return true;
+}
+
+void KeyFrame::FinishThaw()
+{
+    UpdateConnections();
+    mpKeyFrameDB->add(this);
+}
+
+bool KeyFrame::NotErase()
+{
+    unique_lock<mutex> lock(mMutexConnections);
+    return mbNotErase;
+}
+
+bool KeyFrame::Freeze(std::ostream* stow)
+{
+    map<KeyFrame*,int> connected;
+    {
+        unique_lock<mutex> lock(mMutexConnections);
+        if(mbBad || mbFrozen || mbNotErase || mnId==mpMap->GetInitKFid())
+            return false;
+        mbFrozen = true;
+        mbOutOfMap = true;
+        connected = mConnectedKeyFrameWeights;
+    }
+    mpKeyFrameDB->erase(this);
+
+    for(map<KeyFrame*,int>::iterator mit=connected.begin(), mend=connected.end(); mit!=mend; mit++)
+        mit->first->EraseConnection(this);
+
+    vector<MapPoint*> vpMapPoints;
+    {
+        unique_lock<mutex> lock(mMutexFeatures);
+        vpMapPoints = mvpMapPoints;
+    }
+
+    if(stow && *stow)
+    {
+        const Sophus::SE3f Tcw = GetPose();
+        vector<Stowed> vStowed;
+        vStowed.reserve(vpMapPoints.size()/3);
+        for(size_t i=0; i<vpMapPoints.size() && i<mvKeysUn.size(); i++)
+        {
+            MapPoint* pMP = vpMapPoints[i];
+            if(!pMP || pMP->isBad())
+                continue;
+            Stowed s;
+            s.u = mvKeysUn[i].pt.x;
+            s.v = mvKeysUn[i].pt.y;
+            s.uRight = mvuRight[i];
+            s.depth = mvDepth[i];
+            s.angle = mvKeysUn[i].angle;
+            s.octave = static_cast<unsigned char>(mvKeysUn[i].octave);
+            memcpy(s.descriptor, mDescriptors.ptr<unsigned char>(static_cast<int>(i)), 32);
+            s.point = pMP->mnId;
+            const Eigen::Vector3f seen = Tcw * pMP->GetWorldPos();
+            s.seen[0] = seen[0];
+            s.seen[1] = seen[1];
+            s.seen[2] = seen[2];
+            vStowed.push_back(s);
+        }
+        const long long at = static_cast<long long>(stow->tellp());
+        const unsigned long long id = mnId;
+        const unsigned int count = static_cast<unsigned int>(vStowed.size());
+        stow->write(reinterpret_cast<const char*>(&id), sizeof(id));
+        stow->write(reinterpret_cast<const char*>(&count), sizeof(count));
+        stow->write(reinterpret_cast<const char*>(vStowed.data()), static_cast<std::streamsize>(vStowed.size()*sizeof(Stowed)));
+        if(*stow)
+            mnStowedAt = at;
+    }
+
+    for(size_t i=0; i<vpMapPoints.size(); i++)
+        if(vpMapPoints[i])
+            vpMapPoints[i]->EraseObservation(this);
+
+    {
+        unique_lock<mutex> lock(mMutexConnections);
+        unique_lock<mutex> lock1(mMutexFeatures);
+        mConnectedKeyFrameWeights.clear();
+        mvpOrderedConnectedKeyFrames.clear();
+        mvOrderedWeights.clear();
+        std::fill(mvpMapPoints.begin(), mvpMapPoints.end(), static_cast<MapPoint*>(NULL));
+    }
+    mpMap->BuryKeyFrame(this);
+    return true;
+}
+
+void KeyFrame::DropBadMapPoints()
+{
+    unique_lock<mutex> lock(mMutexFeatures);
+    for(MapPoint* &pMP : mvpMapPoints)
+        if(pMP && pMP->isBad())
+            pMP = static_cast<MapPoint*>(NULL);
+}
+
+bool KeyFrame::FeaturesReleased()
+{
+    unique_lock<mutex> lock(mMutexFeatures);
+    return mbFeaturesReleased;
 }
 
 bool KeyFrame::isBad()
@@ -710,6 +931,8 @@ void KeyFrame::EraseConnection(KeyFrame* pKF)
 vector<size_t> KeyFrame::GetFeaturesInArea(const float &x, const float &y, const float &r, const bool bRight) const
 {
     vector<size_t> vIndices;
+    if(N==0 || mGrid.empty())
+        return vIndices;
     vIndices.reserve(N);
 
     float factorX = r;
@@ -760,6 +983,8 @@ bool KeyFrame::IsInImage(const float &x, const float &y) const
 
 bool KeyFrame::UnprojectStereo(int i, Eigen::Vector3f &x3D)
 {
+    if(i<0 || static_cast<size_t>(i)>=mvDepth.size())
+        return false;
     const float z = mvDepth[i];
     if(z>0)
     {

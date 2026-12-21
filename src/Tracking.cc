@@ -2020,6 +2020,8 @@ void Tracking::Track()
         cout << "ERROR: There is not an active map in the atlas" << endl;
     }
 
+    DropLongBadPoints();
+
     if(mState!=NO_IMAGES_YET)
     {
         if(mLastFrame.mTimeStamp>mCurrentFrame.mTimeStamp)
@@ -2952,6 +2954,22 @@ void Tracking::CreateMapInAtlas()
     mvIniMatches.clear();
 
     mbCreatedMap = true;
+}
+
+void Tracking::DropLongBadPoints()
+{
+    const double now = MapPoint::Seconds();
+    for(Frame* pFrame : {&mLastFrame, &mCurrentFrame, &mInitialFrame})
+    {
+        for(MapPoint* &pMP : pFrame->mvpMapPoints)
+        {
+            if(!pMP || !pMP->isBad() || now - pMP->BadSince() < 0.5*MapPoint::kHeldByTrackerS)
+                continue;
+            MapPoint* pRep = pMP->GetReplaced();
+            pMP = (pRep && !pRep->isBad()) ? pRep : static_cast<MapPoint*>(NULL);
+        }
+    }
+    MapPoint::sTrackerSweptAt = now;
 }
 
 void Tracking::CheckReplacedInLastFrame()

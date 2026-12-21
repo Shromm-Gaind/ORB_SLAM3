@@ -25,6 +25,7 @@
 #include <netdb.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
+#include <malloc.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -106,6 +107,10 @@ struct Options {
     double map_coarse_m = 0.2;
     double map_keep_m = 60.0;
     std::string map_stow;
+    bool memory_log = false;
+    double slam_keep_m = 0.0;
+    std::string slam_stow;
+    bool keep_culled = false;
     double map_fine_m = 0.1;
     double map_after_m = 2.0;
     double map_settle_s = 3.0;
@@ -136,6 +141,10 @@ void Usage()
                  "  --map-after-m d      and only once the vehicle is this far from where the current map began (2)\n"
                  "  --map-settle-s s     and not for this long after the IMU's initialisation corrects the map (3)\n"
                  "  --map-keep-m m       keyframes farther than this from the newest leave the dense map's grids until the vehicle is back (60); 0 keeps all in\n"
+                 "  --slam-keep-m m      keyframes farther than this from the newest, and sharing no point with it, leave SLAM's working map and stay in its pose graph (0: all kept)\n"
+                 "  --slam-stow file     and what a loop closure needs of them is written to this file, and read back when the vehicle is at such a place again\n"
+                 "  --memory-log         print the process's memory and SLAM's keyframes and map points, made and in the map, every 130 frames\n"
+                 "  --keep-culled        keep the map points and keyframes that have left the map, as stock ORB-SLAM3 does\n"
                  "  --map-stow file      and their depth is kept in this file, not in memory\n"
                  "  --map-coarse-m m     the size of that map's columns, 120 of them a side (0.2: 24 m)\n"
                  "  --map-fine-m m       a second window of columns this size about the vehicle after each, for the planner's search (0.1; 0 for none)\n"
@@ -232,6 +241,10 @@ bool Parse(int argc, char** argv, Options& o)
         else if (a == "--eye-height-m") { std::string v; if (!value(v)) return false; o.eye_height_m = std::max(0.05, std::atof(v.c_str())); }
         else if (a == "--stereo-odometry") o.stereo_odometry = true;
         else if (a == "--mover-superpixels") o.mover_superpixels = true;
+        else if (a == "--memory-log") o.memory_log = true;
+        else if (a == "--slam-keep-m") { std::string v; if (!value(v)) return false; o.slam_keep_m = std::max(0.0, std::atof(v.c_str())); }
+        else if (a == "--slam-stow") { if (!value(o.slam_stow)) return false; }
+        else if (a == "--keep-culled") o.keep_culled = true;
         else if (a == "--map-stow") { if (!value(o.map_stow)) return false; }
         else if (a == "--map-keep-m") { std::string v; if (!value(v)) return false; o.map_keep_m = std::max(0.0, std::atof(v.c_str())); }
         else if (a == "--map-coarse-m") { std::string v; if (!value(v)) return false; o.map_coarse_m = std::max(0.05, std::atof(v.c_str())); }
@@ -1316,6 +1329,28 @@ Sophus::SE3f EyeInBase(const bridge::PairHeader& h)
 
 } // namespace
 
+void LogMemory(ORB_SLAM3::System& slam, double t)
+{
+    long pages = 0, resident = 0;
+    if (std::FILE* f = std::fopen("/proc/self/statm", "r"))
+    {
+        if (std::fscanf(f, "%ld %ld", &pages, &resident) != 2)
+            resident = 0;
+        std::fclose(f);
+    }
+    ORB_SLAM3::Atlas* atlas = slam.GetAtlas();
+    ORB_SLAM3::Map* map = atlas->GetCurrentMap();
+    const struct mallinfo2 heap = mallinfo2();
+    std::printf("[Mem] t %.1f rss_mb %.0f heap_used_mb %.0f heap_free_mb %.0f mapped_mb %.0f keyframes made %lu in_map %lu released %lu frozen %lu thawed %lu places %lu place_hits %lu points made %lu in_map %lu deleted %lu refused %lu dropped %lu sizeof kf %zu mp %zu\n",
+                t, static_cast<double>(resident) * static_cast<double>(sysconf(_SC_PAGESIZE)) / 1048576.0,
+                static_cast<double>(heap.uordblks) / 1048576.0, static_cast<double>(heap.fordblks) / 1048576.0,
+                static_cast<double>(heap.hblkhd) / 1048576.0,
+                ORB_SLAM3::KeyFrame::nNextId, atlas->KeyFramesInMap(), map ? map->KeyFramesReleased() : 0ul, slam.KeyFramesFrozen(), slam.KeyFramesThawed(), slam.FrozenPlaces(), slam.FrozenPlaceHits(),
+                ORB_SLAM3::MapPoint::nNextId, atlas->MapPointsInMap(), map ? map->MapPointsDeleted() : 0ul, ORB_SLAM3::MapPoint::snRefusedObservations.load(), ORB_SLAM3::MapPoint::snDroppedObservers.load(),
+                sizeof(ORB_SLAM3::KeyFrame), sizeof(ORB_SLAM3::MapPoint));
+    std::fflush(stdout);
+}
+
 int main(int argc, char** argv)
 {
     std::set_terminate([] { void* frames[48]; backtrace_symbols_fd(frames, backtrace(frames, 48), 2); std::abort(); });
@@ -1357,6 +1392,10 @@ int main(int argc, char** argv)
     if (options.mover_superpixels)
         std::cerr << "--mover-superpixels does nothing: this OpenCV has no ximgproc (opencv_contrib)\n";
 #endif
+    ORB_SLAM3::KeyFrame::sbReleaseCulled = !options.keep_culled;
+    ORB_SLAM3::MapPoint::sbDeleteCulled = !options.keep_culled;
+    if (options.slam_keep_m > 0)
+        slam.KeepSparseWithin(static_cast<float>(options.slam_keep_m), options.slam_stow);
     ORB_SLAM3::DenseMapping* dense = slam.GetDenseMapper();
     if (dense)
     {
@@ -1462,6 +1501,8 @@ int main(int argc, char** argv)
         const Sophus::SE3f Tcw = slam.TrackStereo(frame.left, frame.right, t, since);
         const float trackMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - started).count();
         ++tracked;
+        if (options.memory_log && tracked % 130 == 1)
+            LogMemory(slam, t);
         trackMsSum += trackMs;
         if (options.preview_hz > 0 && outFd >= 0 && (previewed == 0 || static_cast<double>(h.sim_time_ns - previewed) * 1e-9 >= 1.0 / options.preview_hz))
         {

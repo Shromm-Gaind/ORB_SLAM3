@@ -110,6 +110,90 @@ void Map::EraseMapPoint(MapPoint *pMP)
     // Delete the MapPoint
 }
 
+void Map::BuryKeyFrame(KeyFrame *pKF)
+{
+    if(!KeyFrame::sbReleaseCulled)
+        return;
+    unique_lock<mutex> lock(mMutexMap);
+    mBuriedKeyFrames.emplace_back(pKF, std::chrono::steady_clock::now());
+}
+
+int Map::ReleaseBuried(double olderThanS)
+{
+    vector<KeyFrame*> vpDue;
+    {
+        unique_lock<mutex> lock(mMutexMap);
+        const auto now = std::chrono::steady_clock::now();
+        while(!mBuriedKeyFrames.empty() && std::chrono::duration<double>(now - mBuriedKeyFrames.front().second).count() > olderThanS)
+        {
+            vpDue.push_back(mBuriedKeyFrames.front().first);
+            mBuriedKeyFrames.pop_front();
+        }
+        mnKeyFramesReleased += vpDue.size();
+    }
+    for(KeyFrame* pKF : vpDue)
+    {
+        if(pKF->NotErase())
+            BuryKeyFrame(pKF);
+        else if(pKF->isBad() || pKF->isFrozen())
+            pKF->ReleaseFeatures();
+    }
+    return vpDue.size();
+}
+
+long unsigned int Map::KeyFramesReleased()
+{
+    unique_lock<mutex> lock(mMutexMap);
+    return mnKeyFramesReleased;
+}
+
+void Map::BuryMapPoint(MapPoint *pMP)
+{
+    if(!MapPoint::sbDeleteCulled)
+        return;
+    unique_lock<mutex> lock(mMutexMap);
+    mBuriedMapPoints.emplace_back(pMP, pMP->BadSince());
+}
+
+int Map::DeleteBuriedMapPoints(const vector<KeyFrame*> &vpOthers)
+{
+    const double now = MapPoint::Seconds();
+    const double swept = MapPoint::sTrackerSweptAt.load();
+    vector<MapPoint*> vpDue;
+    vector<KeyFrame*> vpKFs;
+    {
+        unique_lock<mutex> lock(mMutexMap);
+        if(now - mLastSweep < MapPoint::kSweepEveryS)
+            return 0;
+        while(!mBuriedMapPoints.empty())
+        {
+            const double held = mBuriedMapPoints.front().second + MapPoint::kHeldByTrackerS;
+            if(held > mLastSweep || held > swept)
+                break;
+            vpDue.push_back(mBuriedMapPoints.front().first);
+            mBuriedMapPoints.pop_front();
+        }
+        mLastSweep = now;
+        vpKFs.assign(mspKeyFrames.begin(), mspKeyFrames.end());
+        for(const auto &buried : mBuriedKeyFrames)
+            vpKFs.push_back(buried.first);
+        mnMapPointsDeleted += vpDue.size();
+    }
+    for(MapPoint* pMP : vpDue)
+        delete pMP;
+    for(KeyFrame* pKF : vpKFs)
+        pKF->DropBadMapPoints();
+    for(KeyFrame* pKF : vpOthers)
+        pKF->DropBadMapPoints();
+    return vpDue.size();
+}
+
+long unsigned int Map::MapPointsDeleted()
+{
+    unique_lock<mutex> lock(mMutexMap);
+    return mnMapPointsDeleted;
+}
+
 void Map::EraseKeyFrame(KeyFrame *pKF)
 {
     unique_lock<mutex> lock(mMutexMap);
@@ -231,6 +315,8 @@ void Map::clear()
 
     mspMapPoints.clear();
     mspKeyFrames.clear();
+    mBuriedMapPoints.clear();
+    mBuriedKeyFrames.clear();
     mnMaxKFid = mnInitKFid;
     mbImuInitialized = false;
     mvpReferenceMapPoints.clear();

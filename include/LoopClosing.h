@@ -35,6 +35,7 @@
 
 #include <boost/algorithm/string.hpp>
 #include <thread>
+#include <atomic>
 #include <mutex>
 #include "Thirdparty/g2o/g2o/types/types_seven_dof_expmap.h"
 
@@ -73,6 +74,10 @@ public:
 
     // This function will run in a separate thread
     void RunGlobalBundleAdjustment(Map* pActiveMap, unsigned long nLoopKF);
+
+    // How many global bundle adjustments are at work, each on its own copy of the map's points.
+    // Read without mMutexGBA, which an adjustment holds while it waits for the mapper to stop.
+    int GlobalAdjustmentsAtWork() const { return mnGlobalAdjustments.load(); }
 
     bool isRunningGBA(){
         unique_lock<std::mutex> lock(mMutexGBA);
@@ -220,6 +225,7 @@ protected:
     long unsigned int mLastLoopKFid;
 
     // Variables related to Global Bundle Adjustment
+    std::atomic<int> mnGlobalAdjustments{0};
     bool mbRunningGBA;
     bool mbFinishedGBA;
     bool mbStopGBA;

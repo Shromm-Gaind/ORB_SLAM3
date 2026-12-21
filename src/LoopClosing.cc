@@ -2359,7 +2359,13 @@ void LoopClosing::ResetIfRequested()
 }
 
 void LoopClosing::RunGlobalBundleAdjustment(Map* pActiveMap, unsigned long nLoopKF)
-{  
+{
+    struct AtWork {
+        std::atomic<int> &count;
+        explicit AtWork(std::atomic<int> &c) : count(c) { count++; }
+        ~AtWork() { count--; }
+    } atWork(mnGlobalAdjustments);
+  
     Verbose::PrintMess("Starting Global Bundle Adjustment", Verbose::VERBOSITY_NORMAL);
 
 #ifdef REGISTER_TIMES

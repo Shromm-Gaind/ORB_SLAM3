@@ -879,6 +879,31 @@ bool System::isShutDown() {
     return mbShutDown;
 }
 
+void System::KeepSparseWithin(float metres, const std::string &stowPath)
+{
+    mpLocalMapper->KeepWithin(metres, stowPath, mpVocabulary);
+}
+
+long unsigned int System::KeyFramesFrozen()
+{
+    return mpLocalMapper->KeyFramesFrozen();
+}
+
+long unsigned int System::KeyFramesThawed()
+{
+    return mpLocalMapper->KeyFramesThawed();
+}
+
+long unsigned int System::FrozenPlaces()
+{
+    return mpLocalMapper->Places();
+}
+
+long unsigned int System::FrozenPlaceHits()
+{
+    return mpLocalMapper->PlaceHits();
+}
+
 void System::SaveTrajectoryTUM(const string &filename)
 {
     if (Verbose::on) cout << endl << "Saving camera trajectory to " << filename << " ..." << endl;

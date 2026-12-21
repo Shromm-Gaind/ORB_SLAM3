@@ -70,6 +70,7 @@ void LocalMapping::SetTracker(Tracking *pTracker)
 
 void LocalMapping::Run()
 {
+
     mbFinished = false;
 
     while(1)
@@ -205,6 +206,18 @@ void LocalMapping::Run()
 
                 // Check redundant local Keyframes
                 KeyFrameCulling();
+                FreezeFarKeyFrames();
+                ThawWhereSeen();
+                mpAtlas->GetCurrentMap()->ReleaseBuried(20.0);
+                if(mpLoopCloser->GlobalAdjustmentsAtWork()==0)
+                {
+                    vector<KeyFrame*> vpQueued;
+                    {
+                        unique_lock<mutex> lock(mMutexNewKFs);
+                        vpQueued.assign(mlNewKeyFrames.begin(), mlNewKeyFrames.end());
+                    }
+                    mpAtlas->GetCurrentMap()->DeleteBuriedMapPoints(vpQueued);
+                }
 
 #ifdef REGISTER_TIMES
                 std::chrono::steady_clock::time_point time_EndKFCulling = std::chrono::steady_clock::now();
@@ -373,6 +386,234 @@ void LocalMapping::ProcessNewKeyFrame()
 
     // Insert Keyframe in Map
     mpAtlas->AddKeyFrame(mpCurrentKeyFrame);
+    if(mFreezeBeyondM>0.0f)
+    {
+        unique_lock<mutex> lock(mMutexProcessed);
+        mvpProcessed.push_back(mpCurrentKeyFrame);
+    }
+}
+
+void LocalMapping::KeepWithin(float metres, const std::string &stowPath, ORBVocabulary* pVocabulary)
+{
+    mFreezeBeyondM = metres;
+    mitFreeze = mlpUnfrozen.end();
+    if(!stowPath.empty())
+    {
+        mStow.open(stowPath, std::ios::binary | std::ios::trunc);
+        if(mStow)
+            mStowRead.open(stowPath, std::ios::binary);
+        if(!mStow || !mStowRead)
+            std::cerr << "cannot make the keyframes' stow file " << stowPath << ": frozen keyframes cannot be brought back" << std::endl;
+        else
+            mpPlaceVocabulary = pVocabulary;
+    }
+}
+
+void LocalMapping::ThawWhereSeen()
+{
+    const int nCooldown = 40, nNear = 10, nLeastCommon = 20, nHealthy = 150;
+    if(!mpPlaceVocabulary || mvPlaces.empty() || mpCurrentKeyFrame->mnId < mnLastThawAtKF+nCooldown)
+        return;
+    const DBoW2::BowVector &words = mpCurrentKeyFrame->mBowVec;
+    if(words.empty())
+        return;
+
+    std::unordered_map<unsigned int, int> common;
+    for(DBoW2::BowVector::const_iterator vit=words.begin(), vend=words.end(); vit!=vend; vit++)
+    {
+        if(vit->first>=mvPlacesOfWord.size())
+            continue;
+        for(unsigned int slot : mvPlacesOfWord[vit->first])
+            if(mvPlaces[slot].frozen)
+                common[slot]++;
+    }
+    int most = 0;
+    for(const auto &kv : common)
+        most = std::max(most, kv.second);
+    if(most<nLeastCommon)
+    {
+        mnPlaceHitsRunning = 0;
+        return;
+    }
+
+    float best = 0.0f;
+    int bestSlot = -1;
+    const Eigen::Vector3f here = mpCurrentKeyFrame->GetCameraCenter();
+    for(const auto &kv : common)
+    {
+        if(kv.second<0.8f*most)
+            continue;
+        const Place &place = mvPlaces[kv.first];
+        if((place.pKF->GetCameraCenter()-here).norm() > kPlaceWithinM + kPlaceDrift*std::max(0.0f, mTravelledM-place.travelled))
+            continue;
+        DBoW2::BowVector theirs;
+        for(const std::pair<unsigned int, float> &word : mvPlaces[kv.first].words)
+            theirs.addWeight(word.first, word.second);
+        const float score = static_cast<float>(mpPlaceVocabulary->score(words, theirs));
+        if(score>best)
+        {
+            best = score;
+            bestSlot = static_cast<int>(kv.first);
+        }
+    }
+
+    float least = 1.0f;
+    bool any = false;
+    for(KeyFrame* pKF : mpCurrentKeyFrame->GetVectorCovisibleKeyFrames())
+    {
+        if(pKF->isBad() || pKF->OutOfMap() || pKF->mBowVec.empty())
+            continue;
+        least = std::min(least, static_cast<float>(mpPlaceVocabulary->score(words, pKF->mBowVec)));
+        any = true;
+    }
+    if(!any || bestSlot<0 || best<least)
+    {
+        mnPlaceHitsRunning = 0;
+        return;
+    }
+
+    mnPlaceHits++;
+    mnPlaceHitsRunning = (mnLastPlaceHit>=0 && std::abs(bestSlot-mnLastPlaceHit)<=nNear) ? mnPlaceHitsRunning+1 : 1;
+    mnLastPlaceHit = bestSlot;
+    if(mnPlaceHitsRunning<kPlaceHits)
+        return;
+    if(CheckNewKeyFrames() || mnMatchesInliers<nHealthy)
+        return;
+    mnPlaceHitsRunning = 0;
+    mnLastThawAtKF = mpCurrentKeyFrame->mnId;
+    ThawAbout(mvPlaces[bestSlot].pKF);
+}
+
+void LocalMapping::ThawAbout(KeyFrame* pPlace)
+{
+    const long unsigned int nEitherSide = 8;
+    Map* pMap = mpCurrentKeyFrame->GetMap();
+    if(pPlace->GetMap()!=pMap)
+        return;
+    mStow.flush();
+
+    std::unordered_map<unsigned long long, MapPoint*> points;
+    for(MapPoint* pMP : pMap->GetAllMapPoints())
+    {
+        if(!pMP || pMP->isBad())
+            continue;
+        pMP->DropObserversOutOfMap();
+        points[pMP->mnId] = pMP;
+    }
+
+    const long unsigned int first = pPlace->mnId>nEitherSide ? pPlace->mnId-nEitherSide : 0;
+    vector<KeyFrame*> vpThawed;
+    for(std::map<long unsigned int, KeyFrame*>::iterator it=mFrozen.lower_bound(first); it!=mFrozen.end() && it->first<=pPlace->mnId+nEitherSide;)
+    {
+        KeyFrame* pKF = it->second;
+        const Place* pItsPlace = pKF->mnPlaceSlot>=0 ? &mvPlaces[pKF->mnPlaceSlot] : static_cast<const Place*>(NULL);
+        if(!pKF->isFrozen() || !pKF->FeaturesReleased() || pKF->GetMap()!=pMap
+           || !pKF->Thaw(mStowRead, points, pItsPlace ? &pItsPlace->words : NULL))
+        {
+            ++it;
+            continue;
+        }
+        if(pKF->mnPlaceSlot>=0)
+            mvPlaces[pKF->mnPlaceSlot].frozen = false;
+        pKF->mnThawedAtKF = mpCurrentKeyFrame->mnId;
+        vpThawed.push_back(pKF);
+        it = mFrozen.erase(it);
+    }
+    for(KeyFrame* pKF : vpThawed)
+    {
+        pKF->FinishThaw();
+        mlpUnfrozen.push_front(pKF);
+        mnThawed++;
+    }
+
+}
+
+void LocalMapping::FreezeFarKeyFrames()
+{
+    if(mFreezeBeyondM<=0.0f)
+        return;
+    vector<KeyFrame*> vpProcessed;
+    {
+        unique_lock<mutex> lock(mMutexProcessed);
+        vpProcessed.swap(mvpProcessed);
+    }
+    for(KeyFrame* pKF : vpProcessed)
+    {
+        mlpUnfrozen.push_back(pKF);
+        const Eigen::Vector3f at = pKF->GetCameraCenter();
+        if(mbHasLastKeyFrameAt)
+            mTravelledM += (at-mLastKeyFrameAt).norm();
+        mLastKeyFrameAt = at;
+        mbHasLastKeyFrameAt = true;
+    }
+    if(mlpUnfrozen.empty())
+        return;
+    Map* pMap = mpCurrentKeyFrame->GetMap();
+    if(mbInertial && !pMap->GetIniertialBA2())
+        return;
+    const int nSettled = 60, nLooks = 300, nMost = 8;
+    const long unsigned int nHeldThawed = 150;
+    const Eigen::Vector3f here = mpCurrentKeyFrame->GetCameraCenter();
+    const long unsigned int newest = mpCurrentKeyFrame->mnId;
+    const auto unsettled = [&](std::list<KeyFrame*>::iterator it) {
+        return it==mlpUnfrozen.end() || (*it)->mnId+nSettled>newest;
+    };
+    bool wrapped = false;
+    int frozen = 0;
+    for(int looked=0; looked<nLooks && frozen<nMost; looked++)
+    {
+        if(unsettled(mitFreeze))
+        {
+            if(wrapped)
+                return;
+            wrapped = true;
+            mitFreeze = mlpUnfrozen.begin();
+            if(unsettled(mitFreeze))
+                return;
+        }
+        KeyFrame* pKF = *mitFreeze;
+        if(pKF->isBad())
+        {
+            mitFreeze = mlpUnfrozen.erase(mitFreeze);
+            continue;
+        }
+        const bool held = pKF->mnThawedAtKF>0 && pKF->mnThawedAtKF+nHeldThawed>newest;
+        if(!held && pKF->GetMap()==pMap && (pKF->GetCameraCenter()-here).norm()>mFreezeBeyondM && mpCurrentKeyFrame->GetWeight(pKF)==0)
+        {
+            const Eigen::Vector3f at = pKF->GetCameraCenter();
+            const bool place = mpPlaceVocabulary && pKF->mnPlaceSlot<0 && (at-mLastPlaceAt).norm()>=kPlaceEveryM && !pKF->mBowVec.empty();
+            std::vector<std::pair<unsigned int, float> > words;
+            if(place)
+                for(DBoW2::BowVector::const_iterator vit=pKF->mBowVec.begin(), vend=pKF->mBowVec.end(); vit!=vend; vit++)
+                    words.emplace_back(vit->first, static_cast<float>(vit->second));
+            if(pKF->Freeze(mStow.is_open() ? &mStow : static_cast<std::ostream*>(NULL)))
+            {
+                if(place)
+                {
+                    const unsigned int slot = static_cast<unsigned int>(mvPlaces.size());
+                    if(mvPlacesOfWord.empty())
+                        mvPlacesOfWord.resize(mpPlaceVocabulary->size());
+                    for(const std::pair<unsigned int, float> &word : words)
+                        if(word.first<mvPlacesOfWord.size())
+                            mvPlacesOfWord[word.first].push_back(slot);
+                    words.shrink_to_fit();
+                    mvPlaces.push_back(Place{pKF, std::move(words), true, mTravelledM});
+                    pKF->mnPlaceSlot = static_cast<int>(slot);
+                    mLastPlaceAt = at;
+                    mnPlaces++;
+                }
+                else if(pKF->mnPlaceSlot>=0)
+                    mvPlaces[pKF->mnPlaceSlot].frozen = true;
+                if(mpPlaceVocabulary && pKF->StowedAt()>=0)
+                    mFrozen[pKF->mnId] = pKF;
+                mitFreeze = mlpUnfrozen.erase(mitFreeze);
+                frozen++;
+                mnFrozen++;
+                continue;
+            }
+        }
+        ++mitFreeze;
+    }
 }
 
 void LocalMapping::EmptyQueue()

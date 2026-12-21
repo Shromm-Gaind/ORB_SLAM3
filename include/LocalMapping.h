@@ -27,6 +27,10 @@
 #include "KeyFrameDatabase.h"
 #include "Settings.h"
 
+#include <fstream>
+#include <atomic>
+#include <list>
+#include <map>
 #include <mutex>
 
 
@@ -45,6 +49,23 @@ public:
     LocalMapping(System* pSys, Atlas* pAtlas, const float bMonocular, bool bInertial, const string &_strSeqName=std::string());
 
     void SetLoopCloser(LoopClosing* pLoopCloser);
+
+    // Keyframes farther than this from the newest, and sharing no map point with it, are frozen
+    // (KeyFrame::Freeze): the working map, and so memory, follow the reach and not the distance
+    // driven. With a path, what a later loop closure needs of them is written there. 0 keeps all.
+    //
+    // With a path and a vocabulary a loop can still close against frozen keyframes. One frozen
+    // keyframe every kPlaceEveryM keeps its words, in an index of a few kilobytes a place; when
+    // kPlaceHits keyframes running match places next to each other better than the newest
+    // matches its own neighbours, and the place is where the vehicle can be, the frozen
+    // keyframes about it are brought back from the file (KeyFrame::Thaw) for the loop closer to
+    // find and check as it does any other. That waits for a moment the mapper has no keyframe
+    // queued and the tracker holds its points well.
+    void KeepWithin(float metres, const std::string &stowPath, ORBVocabulary* pVocabulary = NULL);
+    long unsigned int KeyFramesFrozen() { return mnFrozen.load(); }
+    long unsigned int KeyFramesThawed() { return mnThawed.load(); }
+    long unsigned int Places() { return mnPlaces.load(); }
+    long unsigned int PlaceHits() { return mnPlaceHits.load(); }
 
     void SetTracker(Tracking* pTracker);
 
@@ -138,6 +159,9 @@ protected:
     void MapPointCulling();
     void SearchInNeighbors();
     void KeyFrameCulling();
+    void FreezeFarKeyFrames();
+    void ThawWhereSeen();
+    void ThawAbout(KeyFrame* pKF);
 
     System *mpSystem;
 
@@ -162,6 +186,43 @@ protected:
     Tracking* mpTracker;
 
     std::list<KeyFrame*> mlNewKeyFrames;
+
+    float mFreezeBeyondM = 0.0f;
+    std::ofstream mStow;
+    // ProcessNewKeyFrame also runs on the loop closer's thread (EmptyQueue), so it only hands the
+    // keyframe over here; the lists below are the mapper thread's own.
+    std::mutex mMutexProcessed;
+    std::vector<KeyFrame*> mvpProcessed;
+    std::list<KeyFrame*> mlpUnfrozen;
+    std::list<KeyFrame*>::iterator mitFreeze = mlpUnfrozen.end();
+    std::atomic<long unsigned int> mnFrozen{0};
+
+    struct Place {
+        KeyFrame* pKF;
+        std::vector<std::pair<unsigned int, float> > words;
+        bool frozen;
+        float travelled;
+    };
+    // A match is a place the vehicle can be at: no farther from the newest keyframe than
+    // kPlaceWithinM and kPlaceDrift of the distance driven since. Forest looks like forest, and
+    // most places that match by their words alone are somewhere else.
+    static constexpr float kPlaceWithinM = 10.0f;
+    static constexpr float kPlaceDrift = 0.05f;
+    float mTravelledM = 0.0f;
+    Eigen::Vector3f mLastKeyFrameAt = Eigen::Vector3f::Zero();
+    bool mbHasLastKeyFrameAt = false;
+    static constexpr float kPlaceEveryM = 2.0f;
+    static constexpr int kPlaceHits = 3;
+    ORBVocabulary* mpPlaceVocabulary = NULL;
+    std::ifstream mStowRead;
+    std::vector<Place> mvPlaces;
+    std::vector<std::vector<unsigned int> > mvPlacesOfWord;
+    std::map<long unsigned int, KeyFrame*> mFrozen;
+    Eigen::Vector3f mLastPlaceAt = Eigen::Vector3f::Constant(1e9f);
+    int mnLastPlaceHit = -1;
+    int mnPlaceHitsRunning = 0;
+    long unsigned int mnLastThawAtKF = 0;
+    std::atomic<long unsigned int> mnThawed{0}, mnPlaces{0}, mnPlaceHits{0};
 
     KeyFrame* mpCurrentKeyFrame;
 

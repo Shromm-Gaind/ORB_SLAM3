@@ -34,6 +34,7 @@
 
 #include <opencv2/core/core.hpp>
 #include <mutex>
+#include <atomic>
 
 #include <boost/serialization/serialization.hpp>
 #include <boost/serialization/array.hpp>
@@ -153,6 +154,29 @@ public:
     void Replace(MapPoint* pMP);    
     MapPoint* GetReplaced();
 
+    // Stock ORB-SLAM3 never frees a point that has left the map, and on a drive at speed five in
+    // six of the points made leave it within a few keyframes. Map::DeleteBuriedMapPoints deletes
+    // one once nothing can still hold it. The tracker drops from the frames it keeps the points
+    // out of the map for half of kHeldByTrackerS and says when it last did, so no keyframe made
+    // later than that can hold one; a sweep after that takes it out of every keyframe; and it is
+    // deleted at the sweep after, kSweepEveryS on. None is deleted while a global bundle
+    // adjustment runs on its own copy of the map's points.
+    static double Seconds();
+    double BadSince() const { return mBadSince.load(); }
+    static std::atomic<double> sTrackerSweptAt;
+    static constexpr double kHeldByTrackerS = 10.0;
+    static constexpr double kSweepEveryS = 5.0;
+    static bool sbDeleteCulled;
+    // Observations not added because the keyframe was out of the map (frozen or bad), and
+    // observers found out of it and dropped as the list was read: ORB-SLAM3 does not keep a
+    // point's observers and a keyframe's matches strictly in step, so a keyframe leaving the map
+    // cannot find every point that lists it, and what it held is freed.
+    static std::atomic<long unsigned int> snRefusedObservations;
+    static std::atomic<long unsigned int> snDroppedObservers;
+    // Drops them now: before a frozen keyframe is brought back, whose keypoints are then not
+    // where an entry left over from before it was frozen says.
+    void DropObserversOutOfMap();
+
     void IncreaseVisible(int n=1);
     void IncreaseFound(int n=1);
     float GetFoundRatio();
@@ -252,7 +276,9 @@ protected:
      int mnFound;
 
      // Bad flag (we do not currently erase MapPoint from memory)
+     void DropFrozenObservers();
      bool mbBad;
+     std::atomic<double> mBadSince{0.0};
      MapPoint* mpReplaced;
      // For save relation without pointer, this is necessary for save/load function
      long long int mBackupReplacedId;

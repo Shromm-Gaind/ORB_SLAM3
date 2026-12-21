@@ -37,6 +37,8 @@
 #include "GeometricCamera.h"
 #include "SerializationUtils.h"
 
+#include <atomic>
+#include <unordered_map>
 #include <mutex>
 
 #include <boost/serialization/base_object.hpp>
@@ -277,6 +279,44 @@ public:
     void SetBadFlag();
     bool isBad();
 
+    // Frees the keypoints, descriptors, words, grid and matches of a keyframe that is out of the
+    // map: stock ORB-SLAM3 keeps all of them for every keyframe it ever culled. The pose, the
+    // spanning tree and the IMU preintegration stay. Called some time after SetBadFlag, when no
+    // thread still works on it.
+    void ReleaseFeatures();
+    bool FeaturesReleased();
+    // Forgets the matches to points that are out of the map, before those are deleted.
+    void DropBadMapPoints();
+
+    // Takes a keyframe the vehicle has left behind out of the working map and keeps it in the
+    // pose graph. Its matches to map points and its covisibility links go as SetBadFlag drops
+    // them, it leaves the place-recognition database, and ReleaseFeatures later frees what it held
+    // of its picture. The pose, the spanning tree, the loop edges and the IMU chain stay: the
+    // trajectory and a loop closure's pose graph still run through it. With `stow`, its keypoints
+    // that had map points are written there first, each point as the keyframe saw it, so that a
+    // later correction of its pose needs no change to the file. False if it is in use.
+    bool Freeze(std::ostream* stow);
+
+    // Brings a frozen keyframe back from what Freeze wrote to `stow`: the keypoints that had map
+    // points, their descriptors, and the points, placed by the pose it has now. A point is shared
+    // with the other keyframes brought back with it through `points`, by the id it had when it
+    // was stowed, and with the map where it still holds that point. `words`, the keyframe's words
+    // as they were, replace the ones computed from the keypoints kept. FinishThaw then links it
+    // into the covisibility graph and the place-recognition database. False if the file fails.
+    bool Thaw(std::istream &stow, std::unordered_map<unsigned long long, MapPoint*> &points,
+              const std::vector<std::pair<unsigned int, float> > *words);
+    void FinishThaw();
+    // Its slot in the local mapper's index of frozen places, and the keyframe at which it was
+    // last brought back.
+    int mnPlaceSlot = -1;
+    long unsigned int mnThawedAtKF = 0;
+    bool isFrozen() const { return mbFrozen.load(); }
+    // Frozen or bad: no map point may list it as an observer any more.
+    bool OutOfMap() const { return mbOutOfMap.load(); }
+    bool NotErase();
+    long long StowedAt() const { return mnStowedAt; }
+    static bool sbReleaseCulled;
+
     // Compute Scene Depth (q=2 median). Used in monocular.
     float ComputeSceneMedianDepth(const int q);
 
@@ -382,15 +422,15 @@ public:
     const float fx, fy, cx, cy, invfx, invfy, mbf, mb, mThDepth;
     cv::Mat mDistCoef;
 
-    // Number of KeyPoints
-    const int N;
+    // Number of KeyPoints; 0 once ReleaseFeatures has freed them
+    int N;
 
     // KeyPoints, stereo coordinate and descriptors (all associated by an index)
-    const std::vector<cv::KeyPoint> mvKeys;
-    const std::vector<cv::KeyPoint> mvKeysUn;
-    const std::vector<float> mvuRight; // negative value for monocular points
-    const std::vector<float> mvDepth; // negative value for monocular points
-    const cv::Mat mDescriptors;
+    std::vector<cv::KeyPoint> mvKeys;
+    std::vector<cv::KeyPoint> mvKeysUn;
+    std::vector<float> mvuRight; // negative value for monocular points
+    std::vector<float> mvDepth; // negative value for monocular points
+    cv::Mat mDescriptors;
 
     //BoW
     DBoW2::BowVector mBowVec;
@@ -487,6 +527,10 @@ protected:
     bool mbNotErase;
     bool mbToBeErased;
     bool mbBad;    
+    bool mbFeaturesReleased = false;
+    std::atomic<bool> mbFrozen{false};
+    std::atomic<bool> mbOutOfMap{false};
+    long long mnStowedAt = -1;
 
     float mHalfBaseline; // Only for visualization
 
@@ -519,7 +563,7 @@ public:
     Sophus::SE3f GetRelativePoseTlr();
 
     //KeyPoints in the right image (for stereo fisheye, coordinates are needed)
-    const std::vector<cv::KeyPoint> mvKeysRight;
+    std::vector<cv::KeyPoint> mvKeysRight;
 
     const int NLeft, NRight;
 

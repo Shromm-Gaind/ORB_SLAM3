@@ -169,6 +169,13 @@
          // Dense mapping thread, or nullptr when DenseMapping.enabled is 0 / absent
          // in the settings file. Feed it depth with DenseMapping::PushDepth.
          DenseMapping* GetDenseMapper() { return mpDenseMapper; }
+
+         // LocalMapping::KeepWithin, before the first frame.
+         void KeepSparseWithin(float metres, const std::string &stowPath);
+         long unsigned int KeyFramesFrozen();
+         long unsigned int KeyFramesThawed();
+         long unsigned int FrozenPlaces();
+         long unsigned int FrozenPlaceHits();
  
          // For debugging
          double GetTimeFromIMUInit();

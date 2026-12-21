@@ -22,6 +22,7 @@
 
 
 #include "MapPoint.h"
+#include <chrono>
 #include "Verbose.h"
 #include "ORBmatcher.h"
 
@@ -31,6 +32,15 @@ namespace ORB_SLAM3
 {
 
 long unsigned int MapPoint::nNextId=0;
+std::atomic<double> MapPoint::sTrackerSweptAt{0.0};
+bool MapPoint::sbDeleteCulled=true;
+std::atomic<long unsigned int> MapPoint::snRefusedObservations{0};
+std::atomic<long unsigned int> MapPoint::snDroppedObservers{0};
+
+double MapPoint::Seconds()
+{
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 mutex MapPoint::mGlobalMutex;
 
 MapPoint::MapPoint():
@@ -146,6 +156,11 @@ KeyFrame* MapPoint::GetReferenceKeyFrame()
 
 void MapPoint::AddObservation(KeyFrame* pKF, int idx)
 {
+    if(pKF->OutOfMap())
+    {
+        snRefusedObservations++;
+        return;
+    }
     unique_lock<mutex> lock(mMutexFeatures);
     tuple<int,int> indexes;
 
@@ -182,7 +197,7 @@ void MapPoint::EraseObservation(KeyFrame* pKF)
             int leftIndex = get<0>(indexes), rightIndex = get<1>(indexes);
 
             if(leftIndex != -1){
-                if(!pKF->mpCamera2 && pKF->mvuRight[leftIndex]>=0)
+                if(!pKF->mpCamera2 && (static_cast<size_t>(leftIndex)>=pKF->mvuRight.size() || pKF->mvuRight[leftIndex]>=0))
                     nObs-=2;
                 else
                     nObs--;
@@ -193,7 +208,7 @@ void MapPoint::EraseObservation(KeyFrame* pKF)
 
             mObservations.erase(pKF);
 
-            if(mpRefKF==pKF)
+            if(mpRefKF==pKF && !mObservations.empty())
                 mpRefKF=mObservations.begin()->first;
 
             // If only 2 observations or less, discard point
@@ -207,9 +222,46 @@ void MapPoint::EraseObservation(KeyFrame* pKF)
 }
 
 
+void MapPoint::DropFrozenObservers()
+{
+    bool dropped = false;
+    for(map<KeyFrame*,tuple<int,int>>::iterator mit=mObservations.begin(); mit!=mObservations.end();)
+    {
+        if(!mit->first->OutOfMap())
+        {
+            ++mit;
+            continue;
+        }
+        mit = mObservations.erase(mit);
+        snDroppedObservers++;
+        dropped = true;
+    }
+    if(mpRefKF && mpRefKF->OutOfMap() && !mObservations.empty())
+        mpRefKF = mObservations.begin()->first;
+    if(!dropped)
+        return;
+    nObs = 0;
+    for(map<KeyFrame*,tuple<int,int>>::iterator mit=mObservations.begin(); mit!=mObservations.end(); ++mit)
+    {
+        KeyFrame* pKF = mit->first;
+        const int leftIndex = get<0>(mit->second), rightIndex = get<1>(mit->second);
+        if(leftIndex!=-1)
+            nObs += (!pKF->mpCamera2 && static_cast<size_t>(leftIndex)<pKF->mvuRight.size() && pKF->mvuRight[leftIndex]>=0) ? 2 : 1;
+        if(rightIndex!=-1)
+            nObs++;
+    }
+}
+
+void MapPoint::DropObserversOutOfMap()
+{
+    unique_lock<mutex> lock(mMutexFeatures);
+    DropFrozenObservers();
+}
+
 std::map<KeyFrame*, std::tuple<int,int>>  MapPoint::GetObservations()
 {
     unique_lock<mutex> lock(mMutexFeatures);
+    DropFrozenObservers();
     return mObservations;
 }
 
@@ -221,11 +273,16 @@ int MapPoint::Observations()
 
 void MapPoint::SetBadFlag()
 {
+    bool wasBad;
     map<KeyFrame*, tuple<int,int>> obs;
     {
         unique_lock<mutex> lock1(mMutexFeatures);
         unique_lock<mutex> lock2(mMutexPos);
+        wasBad = mbBad;
         mbBad=true;
+        if(!wasBad)
+            mBadSince = Seconds();
+        DropFrozenObservers();
         obs = mObservations;
         mObservations.clear();
     }
@@ -242,6 +299,8 @@ void MapPoint::SetBadFlag()
     }
 
     mpMap->EraseMapPoint(this);
+    if(!wasBad)
+        mpMap->BuryMapPoint(this);
 }
 
 MapPoint* MapPoint::GetReplaced()
@@ -257,13 +316,18 @@ void MapPoint::Replace(MapPoint* pMP)
         return;
 
     int nvisible, nfound;
+    bool wasBad;
     map<KeyFrame*,tuple<int,int>> obs;
     {
         unique_lock<mutex> lock1(mMutexFeatures);
         unique_lock<mutex> lock2(mMutexPos);
+        DropFrozenObservers();
         obs=mObservations;
         mObservations.clear();
+        wasBad = mbBad;
         mbBad=true;
+        if(!wasBad)
+            mBadSince = Seconds();
         nvisible = mnVisible;
         nfound = mnFound;
         mpReplaced = pMP;
@@ -303,6 +367,8 @@ void MapPoint::Replace(MapPoint* pMP)
     pMP->ComputeDistinctiveDescriptors();
 
     mpMap->EraseMapPoint(this);
+    if(!wasBad)
+        mpMap->BuryMapPoint(this);
 }
 
 bool MapPoint::isBad()
@@ -343,6 +409,7 @@ void MapPoint::ComputeDistinctiveDescriptors()
         unique_lock<mutex> lock1(mMutexFeatures);
         if(mbBad)
             return;
+        DropFrozenObservers();
         observations=mObservations;
     }
 
@@ -439,12 +506,13 @@ void MapPoint::UpdateNormalAndDepth()
         unique_lock<mutex> lock2(mMutexPos);
         if(mbBad)
             return;
+        DropFrozenObservers();
         observations = mObservations;
         pRefKF = mpRefKF;
         Pos = mWorldPos;
     }
 
-    if(observations.empty())
+    if(observations.empty() || !pRefKF || !observations.count(pRefKF))
         return;
 
     Eigen::Vector3f normal;

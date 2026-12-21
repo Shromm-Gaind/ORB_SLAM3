@@ -29,6 +29,8 @@
 #include "KeyFrame.h"
 
 #include <set>
+#include <deque>
+#include <chrono>
 #include <pangolin/pangolin.h>
 #include <mutex>
 
@@ -82,6 +84,18 @@ public:
     void AddMapPoint(MapPoint* pMP);
     void EraseMapPoint(MapPoint* pMP);
     void EraseKeyFrame(KeyFrame* pKF);
+    // A keyframe that has left the map for good, kept until ReleaseBuried frees what it held.
+    void BuryKeyFrame(KeyFrame* pKF);
+    // Frees the features of the keyframes buried longer ago than this; returns how many.
+    int ReleaseBuried(double olderThanS);
+    long unsigned int KeyFramesReleased();
+    // A point that has left the map for good. DeleteBuriedMapPoints, every MapPoint::kSweepEveryS,
+    // deletes the ones the sweep before this one took out of every keyframe and the tracker has
+    // let go of, then sweeps the keyframes of the map and of `vpOthers` again: a copy of a
+    // keyframe's matches taken before a sweep has that long to be done with. Returns how many.
+    void BuryMapPoint(MapPoint* pMP);
+    int DeleteBuriedMapPoints(const std::vector<KeyFrame*> &vpOthers);
+    long unsigned int MapPointsDeleted();
     void SetReferenceMapPoints(const std::vector<MapPoint*> &vpMPs);
     void InformNewBigChange();
     int GetLastBigChangeIdx();
@@ -168,6 +182,11 @@ protected:
 
     std::set<MapPoint*> mspMapPoints;
     std::set<KeyFrame*> mspKeyFrames;
+    std::deque<std::pair<KeyFrame*, std::chrono::steady_clock::time_point> > mBuriedKeyFrames;
+    long unsigned int mnKeyFramesReleased = 0;
+    std::deque<std::pair<MapPoint*, double> > mBuriedMapPoints;
+    long unsigned int mnMapPointsDeleted = 0;
+    double mLastSweep = 0.0;
 
     // Save/load, the set structure is broken in libboost 1.58 for ubuntu 16.04, a vector is serializated
     std::vector<MapPoint*> mvpBackupMapPoints;

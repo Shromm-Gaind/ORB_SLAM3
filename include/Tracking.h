@@ -234,6 +234,9 @@ protected:
     //void CreateNewMapPoints();
     void CreateInitialMapMonocular();
 
+    // Drops from the frames kept the points that have been out of the map a while, which stock
+    // ORB-SLAM3 goes on matching from one frame to the next, so that they can be deleted.
+    void DropLongBadPoints();
     void CheckReplacedInLastFrame();
     bool TrackReferenceKeyFrame();
     void UpdateLastFrame();
