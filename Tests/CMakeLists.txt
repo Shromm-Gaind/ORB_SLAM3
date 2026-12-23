@@ -259,6 +259,17 @@ if(Eigen3_FOUND)
     target_include_directories(test_DenseFusion PRIVATE ${HYBRID_MODULE_DIR}/include)
     target_link_libraries(test_DenseFusion PRIVATE ${HYBRID_GTEST_LIBS} Eigen3::Eigen)
     add_test(NAME DenseFusion COMMAND test_DenseFusion)
+
+    if(OpenCV_FOUND)
+        add_executable(test_StillWater
+            test_StillWater.cc
+            ${HYBRID_MODULE_DIR}/src/StillWater.cc)
+        target_include_directories(test_StillWater PRIVATE ${HYBRID_MODULE_DIR}/include ${OpenCV_INCLUDE_DIRS})
+        target_link_libraries(test_StillWater PRIVATE ${HYBRID_GTEST_LIBS} ${OpenCV_LIBS} Eigen3::Eigen)
+        add_test(NAME StillWater COMMAND test_StillWater)
+    else()
+        message(STATUS "OpenCV not found: test_StillWater is left out")
+    endif()
 else()
     message(STATUS "Eigen3 not found; skipping test_DenseMap")
 endif()

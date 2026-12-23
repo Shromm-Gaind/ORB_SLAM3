@@ -1133,7 +1133,11 @@ const std::vector<float>& StereoMatcher::disparity(const std::uint8_t* left, con
 
 const std::vector<float>& StereoMatcher::depth(const std::uint8_t* left, const std::uint8_t* right)
 {
-    const std::vector<float>& d = disparity(left, right);
+    return depth_of(disparity(left, right));
+}
+
+const std::vector<float>& StereoMatcher::depth_of(const std::vector<float>& d)
+{
     depth_.assign(d.size(), kNaN);
     for (std::size_t i = 0; i < d.size(); ++i)
     {

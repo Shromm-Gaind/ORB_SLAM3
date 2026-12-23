@@ -251,6 +251,9 @@ public:
     // pair has none or the depth falls outside [min_depth_m, max_depth_m].
     const std::vector<float>& depth(const std::uint8_t* left, const std::uint8_t* right);
 
+    // The depth a disparity of this matcher's size gives, as depth() gives it.
+    const std::vector<float>& depth_of(const std::vector<float>& disparity);
+
     // Where the fovea is centred from now on, in pixels of the picture; it
     // is kept inside the picture. The picture's centre until told.
     void look_at(float x, float y);

@@ -166,6 +166,11 @@ struct DenseConfig {
     // oldest are given up on, so a matcher that cannot keep up costs
     // coverage, not memory.
     int stereo_backlog = 64;
+    // Still water found in each matched pair and given the depth of its
+    // surface in place of what it reflects (StillWater.h). Only for
+    // keyframes of a map whose up is known: one levelled by an IMU, or one
+    // whose world was given to DenseMapping::SetWorld.
+    bool stereo_still_water = false;
     std::string save_path;                 // PLY written at shutdown; empty = do not save
 };
 

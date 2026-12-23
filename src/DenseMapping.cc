@@ -36,6 +36,7 @@
 #include "KeyFrame.h"
 #include "Map.h"
 #include "StereoDepth.h"
+#include "StillWater.h"
 #include "Timing.h"
 #include "Verbose.h"
 
@@ -241,6 +242,9 @@ bool DenseMapping::LoadConfig(const std::string& strSettingsFile, dense_mapping:
         cfg.stereo_fovea_top_only = foveaTopOnly != 0;
         readOptional(fs, "DenseMapping.stereo.denoise", cfg.stereo_denoise);
         readOptional(fs, "DenseMapping.stereo.backlog", cfg.stereo_backlog);
+        int stillWater = cfg.stereo_still_water ? 1 : 0;
+        readOptional(fs, "DenseMapping.stereo.stillWater", stillWater);
+        cfg.stereo_still_water = stillWater != 0;
         {
             cv::FileNode node = fs["DenseMapping.stereo.backend"];
             if (!node.empty() && node.isString())
@@ -367,7 +371,10 @@ int DenseMapping::GetNumSensors() const
 { return static_cast<int>(mvSensors.size()); }
 
 void DenseMapping::SetWorld(const Sophus::SE3f& world_from_slam)
-{ mWorld = world_from_slam; }
+{
+    mWorld = world_from_slam;
+    mWorldGiven = true;
+}
 
 void DenseMapping::KeepWithin(float metres)
 { mKeepWithinM = metres; }
@@ -480,7 +487,7 @@ void DenseMapping::PushStereo(const cv::Mat& left, const cv::Mat& right, double 
         stream.buffer.pop_front();
 }
 
-void DenseMapping::MatchStereo(Pending& p)
+void DenseMapping::MatchStereo(Pending& p, const Eigen::Vector3f* up)
 {
     const Sensor& s = mvSensors[static_cast<std::size_t>(p.sensor)];
     std::unique_ptr<dense_mapping::StereoMatcher>& matcher = mvMatchers[static_cast<std::size_t>(p.sensor)];
@@ -512,12 +519,31 @@ void DenseMapping::MatchStereo(Pending& p)
         if (cfg.coarse_to_fine)
             std::cout << ", coarse to fine over up to " << cfg.pyramid << " halvings with a fovea of " << cfg.fovea
                       << " of each side";
+        if (mCfg.stereo_still_water)
+            std::cout << ", still water given its surface once the map's up is known";
         std::cout << std::endl;
     }
     matcher->look_at(s.K.cx + s.K.fx * mLookRight.load(), s.K.cy + s.K.fy * mLookDown.load());
     const Timing::TimePoint tStart = Timing::Now();
-    const std::vector<float>& depth = matcher->depth(p.pair.left.data(), p.pair.right.data());
+    const std::vector<float>* disparity = &matcher->disparity(p.pair.left.data(), p.pair.right.data());
+    dense_mapping::StillWaterFound water;
+    if (mCfg.stereo_still_water && up)
+    {
+        if (!mpStillWater)
+            mpStillWater.reset(new dense_mapping::StillWater());
+        mvWaterDisparity = *disparity;
+        water = mpStillWater->fill(p.pair.left.data(), p.pair.width, p.pair.height, s.K, s.K.fx * s.baseline_m, *up,
+                                   mvWaterDisparity.data());
+        disparity = &mvWaterDisparity;
+    }
+    const std::vector<float>& depth = matcher->depth_of(*disparity);
     Timing::Add(Timing::DENSE_STEREO, Timing::MsSince(tStart));
+    if (water.regions > 0)
+    {
+        std::lock_guard<std::mutex> lockMap(mMutexMap);
+        ++mStats.still_water;
+        mStats.still_water_px += static_cast<std::uint64_t>(water.filled_px);
+    }
 
     dense_mapping::DepthFrame frame = dense_mapping::decimate_depth_f32(
         depth.data(), p.pair.width, p.pair.height, static_cast<std::size_t>(p.pair.width) * sizeof(float), s.K,
@@ -672,7 +698,9 @@ void DenseMapping::Step()
     Eigen::Vector3f newestAt = Eigen::Vector3f::Zero();
 
     Map* pCurrent = mpAtlas->GetCurrentMap();
-    mMap.set_settling(pCurrent && pCurrent->isImuInitialized() && pCurrent->GetIniertialBA2());
+    const bool levelled = pCurrent && pCurrent->isImuInitialized() && pCurrent->GetIniertialBA2();
+    mMap.set_settling(levelled);
+    const bool upKnown = levelled || mWorldGiven;
     for (Map* pMap: mpAtlas->GetAllMaps())
     {
         if (!pMap)
@@ -823,7 +851,11 @@ void DenseMapping::Step()
             break;
         Pending& p = pending[done];
         if (!p.pair.left.empty())
-            MatchStereo(p); // slow, and outside every lock
+        {
+            const Seen& s = seen[p.id];
+            const Eigen::Vector3f up = (s.Twc.linear() * p.frame.T_cam_sensor.linear()).transpose() * Eigen::Vector3f::UnitZ();
+            MatchStereo(p, upKnown && s.current ? &up : nullptr); // slow, and outside every lock
+        }
         {
             std::lock_guard<std::mutex> lockMap(mMutexMap);
             const Seen& s = seen[p.id];
@@ -959,6 +991,8 @@ std::string DenseMapping::StatusLine()
         os << ", occupancy blocks " << s.occupancy_blocks;
     if (mCfg.settle)
         os << ", settled " << s.settled << " (most " << s.most_settled_m << " m)";
+    if (mCfg.stereo_still_water)
+        os << ", still water in " << s.still_water << " scans (" << s.still_water_px << " px)";
     if (n > 1)
     {
         for (std::size_t i = 0; i < n; ++i)

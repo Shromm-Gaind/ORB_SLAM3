@@ -70,6 +70,7 @@
 
 namespace dense_mapping {
 class StereoMatcher;
+class StillWater;
 }
 
 namespace ORB_SLAM3 {
@@ -120,6 +121,8 @@ public:
         float most_settled_m = 0.0f;
         std::uint64_t left_behind = 0;    // times a keyframe was taken out for lying farther than KeepWithin
         std::size_t stowed = 0;           // keyframes whose depth is in the stow file alone
+        std::uint64_t still_water = 0;    // matched pairs in which still water was found (stereo.stillWater)
+        std::uint64_t still_water_px = 0; // pixels of them given the water's surface in place of what it reflects
     };
 
     // Read the DenseMapping.* keys and the camera intrinsics from an
@@ -138,6 +141,7 @@ public:
 
     // The map's frame in place of SLAM's world: every keyframe's pose is taken through this. For
     // a map without an IMU, whose world is its first camera and not upright; before the first frame.
+    // The frame given is taken to have its z up.
     void SetWorld(const Sophus::SE3f& world_from_slam);
 
     // Keyframes farther than this from the newest are taken out of the grids and keep their depth,
@@ -268,13 +272,15 @@ private:
         bool uncompensated = false;
     };
     Pairing PairDepth(int sensor, double tKeyFrame, Pending& p);
-    // Turn p.pair into p.frame. Dense mapping thread only.
-    void MatchStereo(Pending& p);
+    // Turn p.pair into p.frame. Dense mapping thread only. `up`, where the map's up is known, is that
+    // direction in the sensor's optical frame.
+    void MatchStereo(Pending& p, const Eigen::Vector3f* up);
 
     Atlas* mpAtlas;
     const dense_mapping::DenseConfig mCfg;
     const std::vector<Sensor> mvSensors;
     Sophus::SE3f mWorld;
+    bool mWorldGiven = false;
     std::atomic<float> mKeepWithinM{0.0f};
 
     std::mutex mMutexDepth; // guards mvStreams and mPoses
@@ -301,6 +307,8 @@ private:
     // One matcher per stereo-source sensor, made on its first pair.
     // Thread-private.
     std::vector<std::unique_ptr<dense_mapping::StereoMatcher>> mvMatchers;
+    std::unique_ptr<dense_mapping::StillWater> mpStillWater;
+    std::vector<float> mvWaterDisparity;
     std::atomic<float> mLookRight{0.0f}, mLookDown{0.0f};
     Stats mStats;
 
