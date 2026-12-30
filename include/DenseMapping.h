@@ -274,7 +274,7 @@ private:
     Pairing PairDepth(int sensor, double tKeyFrame, Pending& p);
     // Turn p.pair into p.frame. Dense mapping thread only. `up`, where the map's up is known, is that
     // direction in the sensor's optical frame.
-    void MatchStereo(Pending& p, const Eigen::Vector3f* up);
+    void MatchStereo(Pending& p, const Eigen::Matrix3f* mapFromCamera);
 
     Atlas* mpAtlas;
     const dense_mapping::DenseConfig mCfg;

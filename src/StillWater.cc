@@ -273,6 +273,37 @@ DisparityPlane fitted(const std::vector<cv::Point>& at, const cv::Mat1f& d, int 
     return DisparityPlane{found.x(), found.y(), found.z() - found.x() * middle.x() - found.y() * middle.y()};
 }
 
+/// The plane facing `normal` through the disparity `d` holds at `at`, at the median of their distances along it;
+/// no plane where none of them lies before it.
+DisparityPlane levelled(const std::vector<cv::Point>& at, const cv::Mat1f& d, int step, const Eigen::Vector3d& normal,
+                        const Intrinsics& K)
+{
+    std::vector<float> nearness;
+    for (const cv::Point& p: at)
+    {
+        const double facing = -(normal.x() * (p.x * step - static_cast<double>(K.cx)) / K.fx
+                                + normal.y() * (p.y * step - static_cast<double>(K.cy)) / K.fy + normal.z());
+        if (facing > 1e-6)
+            nearness.push_back(static_cast<float>(d(p) / facing));
+    }
+    if (nearness.empty())
+        return DisparityPlane{};
+    const Eigen::Vector3d plane = -median(nearness) * normal;
+    const double a = plane.x() / K.fx, b = plane.y() / K.fy;
+    return DisparityPlane{a, b, plane.z() - a * K.cx - b * K.cy};
+}
+
+/// Those of `at` whose disparity lies within `residual_px` of the plane.
+std::vector<cv::Point> near_plane(const std::vector<cv::Point>& at, const cv::Mat1f& d, int step, const DisparityPlane& plane,
+                                  float residual_px)
+{
+    std::vector<cv::Point> kept;
+    for (const cv::Point& p: at)
+        if (std::abs(plane.at(cv::Point(p.x * step, p.y * step)) - d(p)) < residual_px)
+            kept.push_back(p);
+    return kept;
+}
+
 /// The ground within a ring `side` wide about one part of the water.
 std::vector<cv::Point> rim(const cv::Mat1i& label, const cv::Mat& stats, int part, int side, const cv::Mat1b& water,
                            const cv::Mat1b& ground)
@@ -295,11 +326,29 @@ std::vector<cv::Point> rim(const cv::Mat1i& label, const cv::Mat& stats, int par
 
 StillWater::StillWater(const StillWaterConfig& cfg): cfg_(cfg) {}
 
+Eigen::Vector3d StillWater::level_for(const Eigen::Vector3d& own, double weight)
+{
+    level_idle_ = 0;
+    if (level_weight_ > 0.0 && degrees_between(own, level_) > cfg_.level_agree_deg)
+    {
+        if (level_weight_ >= cfg_.level_settled && ++level_disagreed_ < cfg_.level_reset_after)
+            return level_;
+        level_weight_ = 0.0;
+    }
+    level_disagreed_ = 0;
+    const double before = std::min(level_weight_, cfg_.level_memory - weight);
+    level_ = (before * level_ + weight * own).normalized();
+    level_weight_ = before + weight;
+    return level_;
+}
+
 StillWaterFound StillWater::fill(const std::uint8_t* left, int width, int height, const Intrinsics& K, float fb,
-                                 const Eigen::Vector3f& up, float* disparity, std::uint8_t* water)
+                                 const Eigen::Matrix3f& map_from_camera, float* disparity, std::uint8_t* water)
 {
     const StillWaterConfig& cfg = cfg_;
     StillWaterFound found;
+    if (++level_idle_ > cfg.level_forget_after)
+        level_weight_ = 0.0;
     if (water)
         std::fill(water, water + static_cast<std::size_t>(width) * height, std::uint8_t(0));
     const cv::Mat1b whole_picture(height, width, const_cast<std::uint8_t*>(left));
@@ -320,10 +369,10 @@ StillWaterFound StillWater::fill(const std::uint8_t* left, int width, int height
             for (int x = 0; x < w; ++x)
                 d(y, x) = whole(y * step, x * step);
     }
-    const auto whole_at = [&](int x, int y) { return cv::Point(x * step, y * step); };
 
     const Surfaces surface = surfaces(d, K, step, std::max(kLeastPlaneWindow, odd(cfg.plane_window)), moments_);
-    const Eigen::Vector3d upward = ground_normal(surface, up.cast<double>().normalized(), cfg);
+    const Eigen::Matrix3d in_map = map_from_camera.cast<double>();
+    const Eigen::Vector3d upward = ground_normal(surface, in_map.row(2).transpose().normalized(), cfg);
     if (upward.isZero())
         return found;
     found.up = upward.cast<float>();
@@ -484,13 +533,20 @@ StillWaterFound StillWater::fill(const std::uint8_t* left, int width, int height
         if (planed)
         {
             plane = fitted(edge, d, step);
-            std::vector<cv::Point> kept;
-            for (const cv::Point& p: edge)
-                if (std::abs(plane.at(whole_at(p.x, p.y)) - d(p)) < cfg.rim_residual_px)
-                    kept.push_back(p);
+            const std::vector<cv::Point> kept = near_plane(edge, d, step, plane, cfg.rim_residual_px);
             if (static_cast<int>(kept.size()) >= area(cfg.rim_least_kept_px))
                 plane = fitted(kept, d, step);
             planed = degrees_between(plane.normal(K), upward) < cfg.ground_cone_deg;
+        }
+        if (planed)
+        {
+            const double weight = std::min(1.0, static_cast<double>(edge.size()) / area(cfg.level_full_rim_px));
+            const Eigen::Vector3d level = in_map.transpose() * level_for(in_map * plane.normal(K), weight);
+            plane = levelled(edge, d, step, level, K);
+            const std::vector<cv::Point> kept = near_plane(edge, d, step, plane, cfg.rim_residual_px);
+            if (static_cast<int>(kept.size()) >= area(cfg.rim_least_kept_px))
+                plane = levelled(kept, d, step, level, K);
+            planed = degrees_between(level, upward) < cfg.ground_cone_deg;
         }
         const cv::Rect box = grown_box(stats, part, 0, label.size());
         for (int y = box.y * step; y < (box.y + box.height) * step; ++y)

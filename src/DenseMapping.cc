@@ -487,7 +487,7 @@ void DenseMapping::PushStereo(const cv::Mat& left, const cv::Mat& right, double 
         stream.buffer.pop_front();
 }
 
-void DenseMapping::MatchStereo(Pending& p, const Eigen::Vector3f* up)
+void DenseMapping::MatchStereo(Pending& p, const Eigen::Matrix3f* mapFromCamera)
 {
     const Sensor& s = mvSensors[static_cast<std::size_t>(p.sensor)];
     std::unique_ptr<dense_mapping::StereoMatcher>& matcher = mvMatchers[static_cast<std::size_t>(p.sensor)];
@@ -527,13 +527,13 @@ void DenseMapping::MatchStereo(Pending& p, const Eigen::Vector3f* up)
     const Timing::TimePoint tStart = Timing::Now();
     const std::vector<float>* disparity = &matcher->disparity(p.pair.left.data(), p.pair.right.data());
     dense_mapping::StillWaterFound water;
-    if (mCfg.stereo_still_water && up)
+    if (mCfg.stereo_still_water && mapFromCamera)
     {
         if (!mpStillWater)
             mpStillWater.reset(new dense_mapping::StillWater());
         mvWaterDisparity = *disparity;
-        water = mpStillWater->fill(p.pair.left.data(), p.pair.width, p.pair.height, s.K, s.K.fx * s.baseline_m, *up,
-                                   mvWaterDisparity.data());
+        water = mpStillWater->fill(p.pair.left.data(), p.pair.width, p.pair.height, s.K, s.K.fx * s.baseline_m,
+                                   *mapFromCamera, mvWaterDisparity.data());
         disparity = &mvWaterDisparity;
     }
     const std::vector<float>& depth = matcher->depth_of(*disparity);
@@ -853,8 +853,8 @@ void DenseMapping::Step()
         if (!p.pair.left.empty())
         {
             const Seen& s = seen[p.id];
-            const Eigen::Vector3f up = (s.Twc.linear() * p.frame.T_cam_sensor.linear()).transpose() * Eigen::Vector3f::UnitZ();
-            MatchStereo(p, upKnown && s.current ? &up : nullptr); // slow, and outside every lock
+            const Eigen::Matrix3f mapFromCamera = s.Twc.linear() * p.frame.T_cam_sensor.linear();
+            MatchStereo(p, upKnown && s.current ? &mapFromCamera : nullptr); // slow, and outside every lock
         }
         {
             std::lock_guard<std::mutex> lockMap(mMutexMap);
