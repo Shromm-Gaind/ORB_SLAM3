@@ -43,6 +43,7 @@ constexpr int kLeastPlaneWindow = 7, kLeastEdgeBand = 7;
 constexpr double kLeastColumnMatched = 0.05;
 constexpr double kUpBinDeg = 2.0;
 constexpr int kUpStride = 2, kUpRounds = 2;
+constexpr int kBandRows = 32;
 
 /// The mean of the two middle values where the count is even.
 double median(std::vector<float>& values)
@@ -118,65 +119,123 @@ void each_row(int rows, const Rows& work)
     });
 }
 
-Surfaces surfaces(const cv::Mat1f& d, const Intrinsics& K, int step, int window, std::vector<cv::Mat>& kept)
+int mirrored(int i, int n)
 {
-    kept.resize(kMoments);
-    cv::Mat1d sum[kMoments];
-    for (int m = 0; m < kMoments; ++m)
-    {
-        kept[static_cast<std::size_t>(m)].create(d.rows, d.cols, CV_64FC1);
-        sum[m] = kept[static_cast<std::size_t>(m)];
-    }
-    each_row(d.rows, [&](int y) {
-        const double v = step * y - static_cast<double>(K.cy);
-        for (int x = 0; x < d.cols; ++x)
-        {
-            const bool matched = d(y, x) > 0;
-            const double n = matched ? 1.0 : 0.0, w = matched ? d(y, x) : 0.0, u = step * x - static_cast<double>(K.cx);
-            sum[kN](y, x) = n;
-            sum[kU](y, x) = n * u;
-            sum[kV](y, x) = n * v;
-            sum[kD](y, x) = w;
-            sum[kUU](y, x) = n * u * u;
-            sum[kVV](y, x) = n * v * v;
-            sum[kUV](y, x) = n * u * v;
-            sum[kUD](y, x) = u * w;
-            sum[kVD](y, x) = v * w;
-            sum[kDD](y, x) = w * w;
-        }
-    });
-    for (cv::Mat1d& s: sum)
-        cv::boxFilter(s, s, -1, cv::Size(window, window), cv::Point(-1, -1), false);
+    return i < 0 ? -i : i >= n ? 2 * n - 2 - i : i;
+}
 
-    Surfaces out{cv::Mat3f(d.rows, d.cols), cv::Mat1f(d.rows, d.cols)};
-    const double least = 0.6 * window * window;
-    each_row(d.rows, [&](int y) {
-        for (int x = 0; x < d.cols; ++x)
+/// Row `y`'s moments, each summed over the `window` pixels about its own along the row, the row mirrored about its
+/// end pixels; kMoments to a pixel. `padded` holds window - 1 pixels more than the row.
+void sums_along(const cv::Mat1f& d, const Intrinsics& K, int step, int window, int y, double* padded, double* into)
+{
+    const int cols = d.cols, reach = window / 2;
+    const double v = step * y - static_cast<double>(K.cy);
+    for (int at = -reach; at < cols + reach; ++at)
+    {
+        const int x = mirrored(at, cols);
+        const bool matched = d(y, x) > 0;
+        const double n = matched ? 1.0 : 0.0, w = matched ? d(y, x) : 0.0, u = step * x - static_cast<double>(K.cx);
+        double* const moment = padded + static_cast<std::ptrdiff_t>(at + reach) * kMoments;
+        moment[kN] = n;
+        moment[kU] = n * u;
+        moment[kV] = n * v;
+        moment[kD] = w;
+        moment[kUU] = n * u * u;
+        moment[kVV] = n * v * v;
+        moment[kUV] = n * u * v;
+        moment[kUD] = u * w;
+        moment[kVD] = v * w;
+        moment[kDD] = w * w;
+    }
+    double sum[kMoments] = {};
+    for (int i = 0; i < window; ++i)
+        for (int m = 0; m < kMoments; ++m)
+            sum[m] += padded[i * kMoments + m];
+    std::copy(sum, sum + kMoments, into);
+    for (int x = 0; x + 1 < cols; ++x)
+        for (int m = 0; m < kMoments; ++m)
         {
-            out.normal(y, x) = cv::Vec3f(kNaN, kNaN, kNaN);
-            out.residual_px(y, x) = kNaN;
-            const double n = sum[kN](y, x);
-            if (!(d(y, x) > 0) || n < least)
-                continue;
-            const double su = sum[kU](y, x), sv = sum[kV](y, x), sd = sum[kD](y, x);
-            const double cuu = sum[kUU](y, x) - su * su / n, cvv = sum[kVV](y, x) - sv * sv / n,
-                         cuv = sum[kUV](y, x) - su * sv / n;
-            const double cud = sum[kUD](y, x) - su * sd / n, cvd = sum[kVD](y, x) - sv * sd / n,
-                         cdd = sum[kDD](y, x) - sd * sd / n;
-            const double det = cuu * cvv - cuv * cuv;
-            if (!(det > 1e-6))
-                continue;
-            const double a = (cud * cvv - cvd * cuv) / det, b = (cvd * cuu - cud * cuv) / det;
-            const Eigen::Vector3d plane(a * K.fx, b * K.fy, (sd - a * su - b * sv) / n);
-            const double size = plane.norm();
-            if (!(size > 1e-6))
-                continue;
-            out.normal(y, x) = cv::Vec3f(static_cast<float>(-plane.x() / size), static_cast<float>(-plane.y() / size),
-                                         static_cast<float>(-plane.z() / size));
-            out.residual_px(y, x) = static_cast<float>(std::sqrt(std::max(cdd - a * cud - b * cvd, 0.0) / n));
+            sum[m] += padded[(x + window) * kMoments + m] - padded[x * kMoments + m];
+            into[(x + 1) * kMoments + m] = sum[m];
+        }
+}
+
+/// The picture is worked in bands of kBandRows rows, each with its own part of `kept`: a pixel's moments are summed
+/// over the `window` square about it, the picture mirrored about its edge pixels, a row at a time, and the row's
+/// planes fitted while its sums are at hand. The bands do not depend on how many threads there are.
+Surfaces surfaces(const cv::Mat1f& d, const Intrinsics& K, int step, int window, std::vector<double>& kept)
+{
+    const int rows = d.rows, cols = d.cols, reach = window / 2, wide = cols * kMoments, held = window + 1;
+    const int bands = (rows + kBandRows - 1) / kBandRows;
+    const std::size_t band_doubles = static_cast<std::size_t>(held + 1) * wide + static_cast<std::size_t>(cols + window) * kMoments;
+    kept.resize(bands * band_doubles);
+    Surfaces out{cv::Mat3f(rows, cols), cv::Mat1f(rows, cols)};
+    const double least = 0.6 * window * window;
+    each_row(bands, [&](int band) {
+        double* const ring = kept.data() + band * band_doubles;
+        double* const sum = ring + static_cast<std::size_t>(held) * wide;
+        double* const padded = sum + wide;
+        const auto row_sums = [&](int row) { return ring + static_cast<std::size_t>((row + reach) % held) * wide; };
+        const int first = band * kBandRows, last = std::min(rows, first + kBandRows);
+        std::fill(sum, sum + wide, 0.0);
+        for (int row = first - reach; row < first + reach; ++row)
+        {
+            double* const entering = row_sums(row);
+            sums_along(d, K, step, window, mirrored(row, rows), padded, entering);
+            for (int i = 0; i < wide; ++i)
+                sum[i] += entering[i];
+        }
+        for (int y = first; y < last; ++y)
+        {
+            double* const entering = row_sums(y + reach);
+            sums_along(d, K, step, window, mirrored(y + reach, rows), padded, entering);
+            if (y == first)
+                for (int i = 0; i < wide; ++i)
+                    sum[i] += entering[i];
+            else
+            {
+                const double* const leaving = row_sums(y - reach - 1);
+                for (int i = 0; i < wide; ++i)
+                    sum[i] += entering[i] - leaving[i];
+            }
+            const double* here = sum;
+            for (int x = 0; x < cols; ++x, here += kMoments)
+            {
+                out.normal(y, x) = cv::Vec3f(kNaN, kNaN, kNaN);
+                out.residual_px(y, x) = kNaN;
+                const double n = here[kN];
+                if (!(d(y, x) > 0) || n < least)
+                    continue;
+                const double each = 1.0 / n, su = here[kU], sv = here[kV], sd = here[kD];
+                const double mu = su * each, mv = sv * each, md = sd * each;
+                const double cuu = here[kUU] - su * mu, cvv = here[kVV] - sv * mv, cuv = here[kUV] - su * mv;
+                const double cud = here[kUD] - su * md, cvd = here[kVD] - sv * md, cdd = here[kDD] - sd * md;
+                const double det = cuu * cvv - cuv * cuv;
+                if (!(det > 1e-6))
+                    continue;
+                const double a = (cud * cvv - cvd * cuv) / det, b = (cvd * cuu - cud * cuv) / det;
+                const Eigen::Vector3d plane(a * K.fx, b * K.fy, md - a * mu - b * mv);
+                const double size = plane.norm();
+                if (!(size > 1e-6))
+                    continue;
+                const Eigen::Vector3f normal = (plane * (-1.0 / size)).cast<float>();
+                out.normal(y, x) = cv::Vec3f(normal.x(), normal.y(), normal.z());
+                out.residual_px(y, x) = static_cast<float>(std::sqrt(std::max(cdd - a * cud - b * cvd, 0.0) * each));
+            }
         }
     });
     return out;
+}
+
+/// How many bins of kUpBinDeg from straight along `along` (> 0) a direction lies that reaches `across` to the side:
+/// the nearest whole number of them, as many as `edges` holds and one more where it lies beyond them all.
+int bins_aside(double across, double along, const std::vector<double>& edges)
+{
+    const double size = std::abs(across);
+    int bins = 0;
+    while (bins < static_cast<int>(edges.size()) && size >= edges[static_cast<std::size_t>(bins)] * along)
+        ++bins;
+    return across < 0 ? -bins : bins;
 }
 
 /// The way the ground faces: the commonest normal among the well-fitted planes within `cfg.up_search_deg` of `up`,
@@ -187,26 +246,29 @@ Eigen::Vector3d ground_normal(const Surfaces& surface, const Eigen::Vector3d& up
     const int bins = 2 * static_cast<int>(std::ceil(cfg.up_search_deg / kUpBinDeg)) + 1, middle = bins / 2;
     const Eigen::Vector3d right = up.unitOrthogonal(), forward = up.cross(right);
     const double least_cosine = std::cos(cfg.up_search_deg / kDegrees);
-    const auto facing = [&](int y, int x, Eigen::Vector3d& normal) {
-        const cv::Vec3f& n = surface.normal(y, x);
-        if (!(surface.residual_px(y, x) < cfg.ground_residual_px))
-            return false;
-        normal = Eigen::Vector3d(n[0], n[1], n[2]);
-        return normal.dot(up) > least_cosine;
-    };
-    cv::Mat1f seen(bins, bins, 0.0f);
-    Eigen::Vector3d normal;
+    std::vector<Eigen::Vector3d> facing;
     for (int y = 0; y < surface.normal.rows; y += kUpStride)
         for (int x = 0; x < surface.normal.cols; x += kUpStride)
         {
-            if (!facing(y, x, normal))
+            if (!(surface.residual_px(y, x) < cfg.ground_residual_px))
                 continue;
-            const double along = normal.dot(up);
-            const int a = middle + static_cast<int>(std::lround(std::atan2(normal.dot(right), along) * kDegrees / kUpBinDeg));
-            const int b = middle + static_cast<int>(std::lround(std::atan2(normal.dot(forward), along) * kDegrees / kUpBinDeg));
-            if (a >= 0 && a < bins && b >= 0 && b < bins)
-                seen(a, b) += 1.0f;
+            const cv::Vec3f& n = surface.normal(y, x);
+            const Eigen::Vector3d normal(n[0], n[1], n[2]);
+            if (normal.dot(up) > least_cosine)
+                facing.push_back(normal);
         }
+    std::vector<double> edges(static_cast<std::size_t>(middle) + 1);
+    for (std::size_t bin = 0; bin < edges.size(); ++bin)
+        edges[bin] = std::tan((static_cast<double>(bin) + 0.5) * kUpBinDeg / kDegrees);
+    cv::Mat1f seen(bins, bins, 0.0f);
+    for (const Eigen::Vector3d& normal: facing)
+    {
+        const double along = normal.dot(up);
+        const int a = middle + bins_aside(normal.dot(right), along, edges);
+        const int b = middle + bins_aside(normal.dot(forward), along, edges);
+        if (a >= 0 && a < bins && b >= 0 && b < bins)
+            seen(a, b) += 1.0f;
+    }
     cv::Mat1f gathered;
     cv::blur(seen, gathered, cv::Size(3, 3), cv::Point(-1, -1), cv::BORDER_CONSTANT);
     for (int a = 0; a < bins; ++a)
@@ -225,13 +287,12 @@ Eigen::Vector3d ground_normal(const Surfaces& surface, const Eigen::Vector3d& up
     {
         Eigen::Vector3d sum = Eigen::Vector3d::Zero();
         facing_it = 0;
-        for (int y = 0; y < surface.normal.rows; y += kUpStride)
-            for (int x = 0; x < surface.normal.cols; x += kUpStride)
-                if (facing(y, x, normal) && normal.dot(found) > gather_cosine)
-                {
-                    sum += normal;
-                    ++facing_it;
-                }
+        for (const Eigen::Vector3d& normal: facing)
+            if (normal.dot(found) > gather_cosine)
+            {
+                sum += normal;
+                ++facing_it;
+            }
         if (facing_it == 0)
             return Eigen::Vector3d::Zero();
         found = sum.normalized();
@@ -370,26 +431,28 @@ StillWaterFound StillWater::fill(const std::uint8_t* left, int width, int height
                 d(y, x) = whole(y * step, x * step);
     }
 
-    const Surfaces surface = surfaces(d, K, step, std::max(kLeastPlaneWindow, odd(cfg.plane_window)), moments_);
+    const Surfaces surface = surfaces(d, K, step, std::max(kLeastPlaneWindow, odd(cfg.plane_window)), kept_);
     const Eigen::Matrix3d in_map = map_from_camera.cast<double>();
     const Eigen::Vector3d upward = ground_normal(surface, in_map.row(2).transpose().normalized(), cfg);
     if (upward.isZero())
         return found;
     found.up = upward.cast<float>();
 
-    cv::Mat1b level(h, w), below(h, w);
-    cv::Mat1f across(h, w), tilt_deg(h, w);
+    const double cone_cosine = std::cos(cfg.ground_cone_deg / kDegrees);
+    cv::Mat1b level(h, w), below(h, w), in_cone(h, w);
+    cv::Mat1f across(h, w);
+    std::vector<double> right_of_centre(static_cast<std::size_t>(w));
+    for (int x = 0; x < w; ++x)
+        right_of_centre[static_cast<std::size_t>(x)] = (x * step - static_cast<double>(K.cx)) / K.fx;
     each_row(h, [&](int y) {
+        const double under_centre = (y * step - static_cast<double>(K.cy)) / K.fy;
         for (int x = 0; x < w; ++x)
         {
             const cv::Vec3f& facing = surface.normal(y, x);
-            tilt_deg(y, x) = kNaN;
-            if (std::isfinite(facing[0]))
-                tilt_deg(y, x) = static_cast<float>(degrees_between(Eigen::Vector3d(facing[0], facing[1], facing[2]), upward));
-            const Eigen::Vector3d ray((x * step - static_cast<double>(K.cx)) / K.fx,
-                                      (y * step - static_cast<double>(K.cy)) / K.fy, 1.0);
+            in_cone(y, x) = Eigen::Vector3d(facing[0], facing[1], facing[2]).dot(upward) > cone_cosine ? 255 : 0;
+            const Eigen::Vector3d ray(right_of_centre[static_cast<std::size_t>(x)], under_centre, 1.0);
             below(y, x) = -ray.dot(upward) > cfg.below_horizon ? 255 : 0;
-            level(y, x) = tilt_deg(y, x) < cfg.ground_cone_deg && surface.residual_px(y, x) < cfg.ground_residual_px ? 255 : 0;
+            level(y, x) = in_cone(y, x) && surface.residual_px(y, x) < cfg.ground_residual_px ? 255 : 0;
             across(y, x) = 0.0f;
             if (!(d(y, x) > 0))
                 continue;
@@ -424,8 +487,7 @@ StillWaterFound StillWater::fill(const std::uint8_t* left, int width, int height
         {
             if (!(d(y, x) > 0) || !below(y, x))
                 continue;
-            const bool ground_by_normal = tilt_deg(y, x) < cfg.ground_cone_deg;
-            marks(y, x) = above(y, x) - across(y, x) > cfg.behind_px && !ground_by_normal ? 255 : 0;
+            marks(y, x) = above(y, x) - across(y, x) > cfg.behind_px && !in_cone(y, x) ? 255 : 0;
             behind(y, x) = wide(y, x) - across(y, x) > cfg.behind_px ? 255 : 0;
         }
     cv::morphologyEx(marks, marks, cv::MORPH_OPEN, rectangle(odd(cfg.mark_opening), odd(cfg.mark_opening)));
@@ -504,6 +566,9 @@ StillWaterFound StillWater::fill(const std::uint8_t* left, int width, int height
             continue;
         region(box) |= patch;
     }
+
+    if (cv::countNonZero(region) == 0)
+        return found;
 
     cv::morphologyEx(region, region, cv::MORPH_CLOSE, ellipse(odd(cfg.closing)));
     const cv::Mat1b outside = ~region;

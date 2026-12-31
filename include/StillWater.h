@@ -176,7 +176,7 @@ private:
     Eigen::Vector3d level_for(const Eigen::Vector3d& own, double weight);
 
     StillWaterConfig cfg_;
-    std::vector<cv::Mat> moments_;
+    std::vector<double> kept_;
     Eigen::Vector3d level_ = Eigen::Vector3d::Zero();
     double level_weight_ = 0.0;
     int level_disagreed_ = 0, level_idle_ = 0;
